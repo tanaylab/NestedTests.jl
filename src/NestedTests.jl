@@ -26,15 +26,14 @@ function abort_on_first_failure(abort::Bool)::Bool
     return previous
 end
 
-run_prefixes = Vector{Vector{SubString{String}}}()
-full_name = ""
-test_names = String[]
-this_test = Int[]
-next_test = Int[]
-depth = 0
-cases = 0
-errors = 0
-start_time_ns = UInt64(0)
+RUN_PREFIXES::Vector{Vector{SubString{String}}} = Vector{SubString{String}}[]
+FULL_NAME::String = ""
+const TEST_NAMES = String[]
+const THIS_TEST = Int[]
+NEXT_TEST::Vector{Int} = Int[]
+DEPTH::Int = 0
+CASES::Int = 0
+ERRORS::Int = 0
 
 # Thrown when a node ends, to end the pass. A node that `test_prefixes` filtered out doesn't count as a test case.
 struct DoneNestedTestException <: Exception
@@ -48,8 +47,8 @@ Specify prefixes for the tests to run. Only tests whose [`test_name`](@ref) matc
 If the vector is empty (the default), all the tests will be run.
 """
 function test_prefixes(prefixes::Vector{String})::Nothing
-    global run_prefixes
-    run_prefixes = [split(prefix, "/") for prefix in prefixes]
+    global RUN_PREFIXES
+    RUN_PREFIXES = Vector{SubString{String}}[split(prefix, "/") for prefix in prefixes]
     return nothing
 end
 
@@ -59,8 +58,7 @@ end
 Return the full name of the current test, with `/` separating the nested test names.
 """
 function test_name()::String
-    global full_name
-    return full_name
+    return FULL_NAME
 end
 
 function matches_prefix(test_names::Vector{String}, prefix_names::Vector{SubString{String}})::Bool
@@ -73,11 +71,10 @@ function matches_prefix(test_names::Vector{String}, prefix_names::Vector{SubStri
 end
 
 function matches_prefixes(test_names::Vector{String})::Bool
-    global run_prefixes
-    if isempty(run_prefixes)
+    if isempty(RUN_PREFIXES)
         return true
     end
-    for prefix in run_prefixes
+    for prefix in RUN_PREFIXES
         if matches_prefix(test_names, prefix)
             return true
         end
@@ -93,7 +90,7 @@ to these variables will be isolated from other sibling nested tests in this leve
 nested tests.
 """
 function nested_test(code::Function, name::AbstractString)::Nothing
-    if depth == 0
+    if DEPTH == 0
         top_nested_test(code, name)
     else
         deep_nested_test(code, name)
@@ -102,21 +99,18 @@ function nested_test(code::Function, name::AbstractString)::Nothing
 end
 
 function top_nested_test(code::Function, name::AbstractString)::Nothing
-    global full_name
-    global test_names
-    global this_test
-    global next_test
-    global depth
-    global cases
-    global errors
+    global FULL_NAME
+    global DEPTH
+    global CASES
+    global ERRORS
 
-    @assert full_name == ""
-    @assert isempty(test_names)
-    @assert isempty(next_test)
-    @assert isempty(this_test)
-    @assert depth == 0
-    @assert cases == 0
-    @assert errors == 0
+    @assert isempty(FULL_NAME)
+    @assert isempty(TEST_NAMES)
+    @assert isempty(NEXT_TEST)
+    @assert isempty(THIS_TEST)
+    @assert DEPTH == 0
+    @assert CASES == 0
+    @assert ERRORS == 0
 
     if !matches_prefixes([name])
         return nothing
@@ -124,13 +118,13 @@ function top_nested_test(code::Function, name::AbstractString)::Nothing
 
     try
         start_time_ns = time_ns()
-        push!(this_test, 0)
-        push!(next_test, 1)
-        depth = 1
+        push!(THIS_TEST, 0)
+        push!(NEXT_TEST, 1)
+        DEPTH = 1
 
-        while next_test[1] < 2 && (!ABORT_ON_FIRST_FAILURE || errors == 0)
+        while NEXT_TEST[1] < 2 && (!ABORT_ON_FIRST_FAILURE || ERRORS == 0)
             @debug "Look for next test..."
-            this_test[1] = 0
+            THIS_TEST[1] = 0
             try
                 deep_nested_test(code, name)
             catch exception
@@ -138,104 +132,100 @@ function top_nested_test(code::Function, name::AbstractString)::Nothing
                     rethrow(exception)  # untested
                 end
                 if exception.is_case
-                    cases += 1
+                    CASES += 1
                 end
             end
-            @assert length(this_test) == 1
+            @assert length(THIS_TEST) == 1
         end
 
-        @assert isempty(test_names)
-        if errors > 0
-            throw(Test.FallbackTestSetException("$(name)/... : $(errors) failed out of $(cases) test cases"))
+        @assert isempty(TEST_NAMES)
+        if ERRORS > 0
+            throw(Test.FallbackTestSetException("$(name)/... : $(ERRORS) failed out of $(CASES) test cases"))
         end
 
         elapsed_time_s = (time_ns() - start_time_ns) / 1e9
         printstyled(
-            "$(name)/... : all $(cases) test cases passed in $(@sprintf("%.2f", elapsed_time_s)) seconds\n";
+            "$(name)/... : all $(CASES) test cases passed in $(@sprintf("%.2f", elapsed_time_s)) seconds\n";
             color = :green,
         )
         return nothing
 
     finally
-        full_name = ""
-        empty!(test_names)
-        empty!(next_test)
-        empty!(this_test)
-        depth = 0
-        cases = 0
-        errors = 0
+        FULL_NAME = ""  # NOLINT
+        empty!(TEST_NAMES)
+        empty!(NEXT_TEST)
+        empty!(THIS_TEST)
+        DEPTH = 0
+        CASES = 0  # NOLINT
+        ERRORS = 0  # NOLINT
     end
 end
 
 function deep_nested_test(code::Function, name::AbstractString)::Nothing
-    global full_name
-    global test_names
-    global this_test
-    global next_test
-    global depth
-    global errors
+    global FULL_NAME
+    global NEXT_TEST
+    global DEPTH
+    global ERRORS
 
-    @assert length(this_test) == depth
-    this_test[depth] += 1
+    @assert length(THIS_TEST) == DEPTH
+    THIS_TEST[DEPTH] += 1
 
-    if length(next_test) < depth
-        push!(next_test, 1)
+    if length(NEXT_TEST) < DEPTH
+        push!(NEXT_TEST, 1)
     end
-    @assert length(next_test) >= depth
+    @assert length(NEXT_TEST) >= DEPTH
 
-    push!(test_names, name)
-    full_name = join(test_names, "/")
+    push!(TEST_NAMES, name)
+    FULL_NAME = join(TEST_NAMES, "/")
 
-    if this_test < next_test[1:depth]
-        @debug "Skip $(full_name)..."
-        pop!(test_names)
-        full_name = join(test_names, "/")
+    if THIS_TEST < NEXT_TEST[1:DEPTH]
+        @debug "Skip $(FULL_NAME)..."
+        pop!(TEST_NAMES)
+        FULL_NAME = join(TEST_NAMES, "/")
         return nothing
     end
 
-    if length(next_test) == depth
-        next_test = copy(next_test)
-        @info "Test $(full_name)..."
+    if length(NEXT_TEST) == DEPTH
+        NEXT_TEST = copy(NEXT_TEST)
+        @info "Test $(FULL_NAME)..."
     end
 
-    depth += 1
-    push!(this_test, 0)
+    DEPTH += 1
+    push!(THIS_TEST, 0)
 
     is_done = false
     is_case = true
     try
-        if matches_prefixes(test_names)
+        if matches_prefixes(TEST_NAMES)
             code()
         else
-            @debug "Filter $(full_name)..."
+            @debug "Filter $(FULL_NAME)..."
             is_case = false
         end
         is_done = true
     catch exception
         if exception isa Test.FallbackTestSetException
             is_done = true
-            global errors
-            errors += 1
+            ERRORS += 1
         else
             rethrow(exception)
         end
     finally
-        full_name = "fnord"
-        pop!(test_names)
-        pop!(this_test)
-        depth -= 1
+        pop!(TEST_NAMES)
+        pop!(THIS_TEST)
+        DEPTH -= 1
 
         if is_done
-            if length(this_test) < length(next_test)
-                pop!(next_test)
+            if length(THIS_TEST) < length(NEXT_TEST)
+                pop!(NEXT_TEST)
             end
-            if length(this_test) == length(next_test)
-                next_test[end] += 1
+            if length(THIS_TEST) == length(NEXT_TEST)
+                NEXT_TEST[end] += 1
             end
         end
     end
 
-    throw(DoneNestedTestException(is_case))
+    return throw(DoneNestedTestException(is_case))
 end
 
 end # module

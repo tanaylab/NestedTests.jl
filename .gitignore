@@ -1,8 +1,13 @@
-deps/.*
-docs/build
 *.jl.*.cov
 *.jl.cov
-junk*
 .*.swo
 .*.swp
+.DS_Store
+TAGS
+deps/.did.*
+deps/build.log
+junk*
+tags
 tracefile.info
+Manifest.toml
+src/assets/modules.svg

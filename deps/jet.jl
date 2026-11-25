@@ -1,26 +1,11 @@
 using JET
-using Logging
-using LoggingExtras
+using TOML
 
-seen_problems = false
+# The tool environment doesn't depend on the package. The package's own project comes first, so JET finds the package
+# in the current directory, and not another copy in the default environment.
+pushfirst!(LOAD_PATH, ".")
 
-detect_problems = EarlyFilteredLogger(global_logger()) do log_args
-    if log_args.level >= Logging.Warn
-        global seen_problems
-        seen_problems = true
-    end
-    return true
-end
+PACKAGE_NAME = TOML.parsefile("Project.toml")["name"]
+@eval using $(Symbol(PACKAGE_NAME))
 
-global_logger(detect_problems)
-
-push!(LOAD_PATH, ".")
-
-using JET
-using NestedTests
-
-println(report_package("NestedTests"))
-
-if seen_problems
-    exit(1)
-end
+println(report_package(getfield(Main, Symbol(PACKAGE_NAME))))

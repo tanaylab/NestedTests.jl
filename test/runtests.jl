@@ -2,7 +2,7 @@ using Test
 
 using NestedTests
 
-lines = String[]
+lines::Vector{String} = String[]
 
 function all_tests()::Nothing
     nested_test("top") do
@@ -143,7 +143,7 @@ test_prefixes(String[])
 @test abort_on_first_failure(true) == false
 @test abort_on_first_failure(false) == true
 
-seen_names = String[]
+seen_names::Vector{String} = String[]
 
 nested_test("parent") do
     nested_test("first") do
