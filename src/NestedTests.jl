@@ -42,7 +42,7 @@ struct DoneNestedTestException <: Exception
 end
 
 """
-    test_prefixes(prefixes::Vector{Union{String}})::Nothing
+    test_prefixes(prefixes::Vector{String})::Nothing
 
 Specify prefixes for the tests to run. Only tests whose [`test_name`](@ref) matches any of these prefixes will be run.
 If the vector is empty (the default), all the tests will be run.
@@ -189,6 +189,7 @@ function deep_nested_test(code::Function, name::AbstractString)::Nothing
     if this_test < next_test[1:depth]
         @debug "Skip $(full_name)..."
         pop!(test_names)
+        full_name = join(test_names, "/")
         return nothing
     end
 

@@ -142,3 +142,19 @@ test_prefixes(String[])
 
 @test abort_on_first_failure(true) == false
 @test abort_on_first_failure(false) == true
+
+seen_names = String[]
+
+nested_test("parent") do
+    nested_test("first") do
+        return nothing
+    end
+    push!(seen_names, test_name())
+    nested_test("second") do
+        return nothing
+    end
+    push!(seen_names, test_name())
+    return nothing
+end
+
+@test seen_names == ["parent", "parent", "parent"]
