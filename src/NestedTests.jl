@@ -22,7 +22,8 @@ setting.
 function abort_on_first_failure(abort::Bool)::Bool
     global ABORT_ON_FIRST_FAILURE
     previous = ABORT_ON_FIRST_FAILURE
-    return ABORT_ON_FIRST_FAILURE = abort
+    ABORT_ON_FIRST_FAILURE = abort
+    return previous
 end
 
 run_prefixes = Vector{Vector{SubString{String}}}()
@@ -35,7 +36,10 @@ cases = 0
 errors = 0
 start_time_ns = UInt64(0)
 
-struct DoneNestedTestException <: Exception end
+# Thrown when a node ends, to end the pass. A node that `test_prefixes` filtered out doesn't count as a test case.
+struct DoneNestedTestException <: Exception
+    is_case::Bool
+end
 
 """
     test_prefixes(prefixes::Vector{Union{String}})::Nothing
@@ -133,7 +137,9 @@ function top_nested_test(code::Function, name::AbstractString)::Nothing
                 if !(exception isa DoneNestedTestException)
                     rethrow(exception)  # untested
                 end
-                cases += 1
+                if exception.is_case
+                    cases += 1
+                end
             end
             @assert length(this_test) == 1
         end
@@ -195,11 +201,13 @@ function deep_nested_test(code::Function, name::AbstractString)::Nothing
     push!(this_test, 0)
 
     is_done = false
+    is_case = true
     try
         if matches_prefixes(test_names)
             code()
         else
             @debug "Filter $(full_name)..."
+            is_case = false
         end
         is_done = true
     catch exception
@@ -226,7 +234,7 @@ function deep_nested_test(code::Function, name::AbstractString)::Nothing
         end
     end
 
-    throw(DoneNestedTestException())
+    throw(DoneNestedTestException(is_case))
 end
 
 end # module

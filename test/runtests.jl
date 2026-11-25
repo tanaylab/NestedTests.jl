@@ -128,3 +128,17 @@ all_tests()
     "---",
     "top top_v: 1",
 ]
+
+empty!(lines)
+
+test_prefixes(["top/mid_1"])
+
+@test_throws "top/... : 1 failed out of 2 test cases" begin
+    println("Ignore the test failure:")
+    all_tests()
+end
+
+test_prefixes(String[])
+
+@test abort_on_first_failure(true) == false
+@test abort_on_first_failure(false) == true
