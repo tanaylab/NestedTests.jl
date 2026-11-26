@@ -1,6 +1,6 @@
-# NestedTests v0.4.1 - run tests in nested environments.
+# NestedTests v0.5.0-dev - run tests in nested environments.
 
-See the [v0.4.1 documentation](https://tanaylab.github.io/NestedTests.jl/v0.4.1) for details.
+See the [v0.5.0-dev documentation](https://tanaylab.github.io/NestedTests.jl/v0.5.0-dev) for details.
 
 ## Motivation
 
@@ -34,7 +34,12 @@ nested_test("top") do
         @test complex_operations_work(db)
     end
 end
+
+run_nested_tests()
 ```
+
+A top-level `nested_test` only registers its test. The call to [`run_nested_tests`](@ref) at the end of
+`test/runtests.jl` runs all of them. If it's missing, the process fails, and says to add it.
 
 The framework will run both the simple operations tests and the complex operations tests. Nested test cases have full
 access to the variables introduced in their parent, following Julia's nested variable scopes; this allows both leaf test
@@ -42,9 +47,62 @@ cases to access the `db` variable from the top level test case. However, the fra
 of the leaf tests will get a fresh database, isolating the leaf tests from each other. If a parent test case fails for
 any reason (including failed `@test` assertions), then its child tests are skipped.
 
-If you call `abort_on_first_failure(true)`, then the first failed test will abort execution. You can also restrict
-the set of test cases that will be executed by specifying a list of prefixes, e.g. `test_prefixes(["top"])` will
-restrict the executed tests to only cases nested under `top`.
+If you call `abort_on_first_failure(true)`, then the first failed test will abort execution. Otherwise, a failed test
+doesn't stop the others, and the error at the end lists every failed top-level test.
+
+You can also restrict the set of test cases that will be executed by specifying a list of prefixes, e.g.
+`test_prefixes(["top"])` will restrict the executed tests to only cases nested under `top`. The usual way is to start
+`test/runtests.jl` with `test_prefixes(ARGS)`, so the arguments of the test run choose the tests.
+
+## Test names
+
+A test name can't be empty, start with `.`, or contain `/`, a tab or a newline. Two sibling tests can't have the same
+name. This holds in every run, so a test can't pass in a serial run and then fail in a parallel one.
+
+## Random values
+
+When `run_nested_tests` starts, it saves the state of the global random number generator, and every run of a test's
+setup starts from that state. So a test sees the same random values in a full run, in a run of only some of the
+tests, and in a parallel run, and a failure can be reproduced by running only that test.
+
+## Parallel runs
+
+Several processes can run the tests of one package together, on one machine or on several machines that share a file
+system. No test runs twice. The flags go in `ARGS`, before or after the prefixes, but the prefixes must be given
+together:
+
+  - `-r <dir>` or `--run <dir>` creates the run directory `<dir>`, or joins it if another process created it. Start as
+    many processes as you like with the same arguments. Without it, the tests run serially in one process, as before.
+  - `-c <dir>` or `--continue <dir>` continues an older run: the tests that passed in it don't run again. With no
+    prefixes, the run has the older run's prefixes.
+  - `-e` or `--expand`, with `--continue`, grows the older run: it covers the union of its prefixes and the given ones,
+    or all the tests if none are given.
+  - `--` ends the flags, so a prefix may start with `-`.
+
+Each process writes its test output to a log in the run directory, and prints one line with its counts. One of them
+prints a status line every 10 seconds. The process that created the run waits for the others, prints one line per
+top-level test and the logs of the processes that didn't pass, and fails if the run did. It also prints a report of
+the time spent, and the speedup over an estimated serial run. Later runs use the timings of earlier ones to decide
+which tests to run first.
+
+Parallel runs need `flock`, so they work on Linux and macOS. Serial runs work everywhere.
+
+## Changes in 0.5.0
+
+New features:
+
+  - Parallel runs (`--run`), on any number of machines, with a status line and a final report.
+  - Continuing a run (`--continue`), so only the tests that didn't pass run again, and growing it (`--expand`).
+  - The same random values for a test in every kind of run.
+  - Without `abort_on_first_failure`, a failed top-level test no longer stops the ones after it.
+
+Changes that break compatibility:
+
+  - Every `test/runtests.jl` must end with `run_nested_tests()`. The tests run after all the module code.
+  - Global random values differ from those of 0.4, since every run of a test's setup starts from the saved state.
+  - An argument that starts with `-` must be a known flag, unless it comes after `--`.
+  - Test names must follow the rules above, in serial runs too.
+  - NestedTests requires Julia 1.10.
 
 NOTE: Don't try to wrap `nested_test` inside a `@testset` - it won't work since `@testset` takes over the failed `@test`
 assertions making it difficult for the `nested_test` to tell when a test case failed. It would have been nice to

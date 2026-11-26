@@ -1,7 +1,7 @@
 name = "NestedTests"
 uuid = "c7752788-e2db-4f03-8189-845608b41f97"
 authors = ["Oren Ben-Kiki <oren@ben-kiki.org>"]
-version = "0.4.1"
+version = "0.5.0-dev"
 
 [workspace]
 projects = [
@@ -18,6 +18,7 @@ projects = [
 ArgParse = "c7e460c6-2fb9-53a9-8c5b-16f535851c63"
 Logging = "56ddb016-857b-54e1-b83d-db4d58db5568"
 Printf = "de0858da-6303-5e67-8744-51eddeeeb8d7"
+Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 
 [compat]

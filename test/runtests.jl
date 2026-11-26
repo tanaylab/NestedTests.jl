@@ -1,3 +1,4 @@
+using Random
 using Test
 
 using NestedTests
@@ -225,7 +226,7 @@ function arguments_tests()::Nothing
 
     test_prefixes(["--", "a/b", "-c/d"])
     @test NestedTests.RUN_PREFIXES == [["a", "b"], ["-c", "d"]]
-    @test NestedTests.RUN_DIRECTORY == ""
+    @test isempty(NestedTests.RUN_DIRECTORY)
 
     @test_throws "too many arguments" test_prefixes(["a/b", "--", "-c/d"])
 
@@ -235,7 +236,7 @@ function arguments_tests()::Nothing
     run_directory = joinpath(base_directory, "runs", "first")
     @test printed_by_test_prefixes(["-r", run_directory, "a/b"]) == "NestedTests run directory: $(run_directory)\n"
     @test NestedTests.RUN_DIRECTORY == run_directory
-    @test NestedTests.CONTINUE_DIRECTORY == ""
+    @test isempty(NestedTests.CONTINUE_DIRECTORY)
     @test read(joinpath(run_directory, "prefixes"), String) == "a/b\n"
     @test !ispath(joinpath(run_directory, "continue"))
     @test readdir(run_directory) == ["claims", "prefixes", "runners"]
@@ -251,7 +252,7 @@ function arguments_tests()::Nothing
     cd(base_directory) do
         @test printed_by_test_prefixes(["-r", "relative"]) == "NestedTests run directory: $(pwd())/relative\n"
         @test isfile(joinpath(pwd(), "relative", "prefixes"))
-        @test read(joinpath(pwd(), "relative", "prefixes"), String) == ""
+        @test isempty(read(joinpath(pwd(), "relative", "prefixes"), String))
         test_prefixes(["-r", "relative"])
         @test isempty(NestedTests.RUN_PREFIXES)
         return nothing
@@ -267,7 +268,12 @@ function arguments_tests()::Nothing
     test_prefixes(["-r", continued_directory])
     @test NestedTests.CONTINUE_DIRECTORY == run_directory
     @test_throws "continues: $(run_directory)" test_prefixes(["-r", continued_directory, "-c", continued_directory])
-    @test_throws "the run $(run_directory) continues: \n" test_prefixes(["-r", run_directory, "-c", continued_directory])
+    @test_throws "the run $(run_directory) continues: \n" test_prefixes([
+        "-r",
+        run_directory,
+        "-c",
+        continued_directory,
+    ])
 
     test_prefixes(["-r", joinpath(base_directory, "runs", "inside"), "-c", run_directory, "a/b/c"])
     @test NestedTests.RUN_PREFIXES == [["a", "b", "c"]]
@@ -304,7 +310,7 @@ function arguments_tests()::Nothing
     @test_throws "has ended; use a new run directory" test_prefixes(["-r", run_directory])
 
     test_prefixes(String[])
-    @test NestedTests.RUN_DIRECTORY == ""
+    @test isempty(NestedTests.RUN_DIRECTORY)
     @test isempty(NestedTests.RUN_PREFIXES)
     return nothing
 end
@@ -449,8 +455,8 @@ function pass_tests()::Nothing
             return nothing
         end
         @test true == false
-        nested_test("second") do
-            return nothing  # untested
+        nested_test("second") do  # untested
+            return nothing
         end
     end
     @test_throws "failing/... : 1 failed out of 2 test cases" begin
@@ -487,16 +493,16 @@ function timing_tests()::Nothing
         ("claim", "top", "unlikely", "top/c", "success"),
         ("fruitless", "top", "unlikely", "top", "complete"),
     ]
-    @test all(pass[9] != "" for pass in passes if pass[4] == "claim")
-    @test all(pass[9] == "" for pass in passes if pass[4] == "fruitless")
+    @test all(!isempty(pass[9]) for pass in passes if pass[4] == "claim")
+    @test all(isempty(pass[9]) for pass in passes if pass[4] == "fruitless")
 
     befores = [line for line in lines if line[1] == "before"]
     @test Dict(before[2] => before[3] for before in befores) ==
           Dict("top" => "1", "top/a" => "1", "top/b" => "2", "top/c" => "3")
     @test [before[5] for before in befores if before[2] == "top/a"] == ["cold", "hot", "hot", "hot"]
 
-    @test [(line[2], line[4]) for line in lines if line[1] == "self"] ==
-          [("top/a", "cold"), ("top/b", "cold"), ("top/c", "cold")]
+    selfs = [(line[2], line[4]) for line in lines if line[1] == "self"]
+    @test selfs == [("top/a", "cold"), ("top/b", "cold"), ("top/c", "cold")]
     @test [line[2] for line in lines if line[1] == "after"] == ["top"]
     @test !any(line[1] == "sleep" for line in lines)
 
@@ -627,7 +633,13 @@ function run_choice(prior_lines::Vector{String})::Vector{Vector{String}}
 end
 
 function choice_tests()::Nothing
-    befores = ["before\tx\t1\t1.0\tcold", "before\ty\t2\t1.0\tcold", "before\tx/b\t2\t0.5\tcold"]
+    # The prior also names a top test `gone`, which the run doesn't register, so it's never expected.
+    befores = [
+        "before\tx\t1\t1.0\tcold",
+        "before\ty\t2\t1.0\tcold",
+        "before\tx/b\t2\t0.5\tcold",
+        "before\tgone\t3\t1.0\tcold",
+    ]
 
     # The root costs the `before` of `x` and `y`, 2 seconds. `x` costs its own `before`, then the `before` of `x/a`
     # and `x/b`: 11.5 seconds.
@@ -692,9 +704,9 @@ function dead_runner_tests()::Nothing
         nested_test("a") do
             @test true == false
         end
-        nested_test("b") do
+        nested_test("b") do  # untested
             push!(ran_names, test_name())
-            return nothing  # untested
+            return nothing
         end
     end
     @test_throws "top/... : 1 failed out of 2 test cases" begin
@@ -784,7 +796,7 @@ function continue_tests()::Nothing
 
     full_directory = joinpath(base_directory, "full")
     test_prefixes(["-r", full_directory, "-c", partial_directory, "--expand"])
-    @test read(joinpath(full_directory, "prefixes"), String) == ""
+    @test isempty(read(joinpath(full_directory, "prefixes"), String))
 
     test_prefixes(["-r", joinpath(base_directory, "unprefixed"), "-c", older_directory, "-e", "top/b"])
     @test isempty(NestedTests.RUN_PREFIXES)
@@ -847,6 +859,7 @@ function prune_tests()::Nothing
     touch(joinpath(mkpath(joinpath(parent_directory, "going", "runners", "1")), "lock"))
     write_claimed_run(joinpath(parent_directory, "dead"), ["top/c"], Pair{String, String}[])
     write_dead_runner(joinpath(parent_directory, "dead", "runners", "1"))
+    write_claimed_run(joinpath(parent_directory, "bare"), ["top/d"], Pair{String, String}[])
     sleep(0.1)
 
     run_directory = joinpath(parent_directory, "current")
@@ -917,7 +930,7 @@ function status_tests()::Nothing
 
     Base.setglobal!(NestedTests, :STATUS_INTERVAL_SECONDS, 0.0)
     mkdir(joinpath(run_directory, "progress.lock"))
-    @test printed_status(1) == ""
+    @test isempty(printed_status(1))
     rm(joinpath(run_directory, "progress.lock"))
     printed = printed_status(1)
     @test !occursin("Failed: top/a", printed)
@@ -992,6 +1005,101 @@ end
 
 report_tests()
 
+random_values::Vector{Float64} = Float64[]
+
+function register_random_tree()::Nothing
+    nested_test("random") do
+        push!(random_values, rand())
+        for leaf in ("a", "b")
+            nested_test(leaf) do
+                push!(random_values, rand())
+                return nothing
+            end
+        end
+        return nothing
+    end
+    return nothing
+end
+
+# Every pass starts from the random state of the final call, in serial, prefix and parallel runs alike.
+function random_tests()::Nothing
+    Random.seed!(7)
+    first_draw = rand()
+    second_draw = rand()
+
+    for arguments in (String[], ["random/b"], ["-r", joinpath(mktempdir(), "run")])
+        test_prefixes(arguments)
+        Random.seed!(7)
+        empty!(random_values)
+        register_random_tree()
+        run_nested_tests()
+        if arguments == ["random/b"]
+            # The filtered leaf `a` ends the first pass without drawing.
+            @test random_values == [first_draw, first_draw, second_draw, first_draw]
+        else
+            @test random_values == [first_draw, second_draw, first_draw, second_draw, first_draw]
+        end
+    end
+
+    test_prefixes(String[])
+    return nothing
+end
+
+random_tests()
+
+function edge_case_tests()::Nothing
+    # A run directory name the file system rejects.
+    @test_throws Base.IOError test_prefixes(["-r", joinpath(mktempdir(), "x"^300)])
+
+    # A runner whose test throws an error that isn't a test failure aborts the run, and the creator's status is failed.
+    run_directory = prepared_run(String[])
+    nested_test("crashing") do
+        return error("a crash")
+    end
+    @test_throws "a crash" run_nested_tests()
+    @test startswith(readchomp(joinpath(run_directory, "abort")), "the runner 1 failed: a crash")
+    @test read(joinpath(run_directory, "status"), String) == "failed\n"
+
+    # Two siblings with the same name, in a parallel run.
+    prepared_run(String[])
+    nested_test("siblings") do
+        nested_test("same") do
+            return nothing
+        end
+        nested_test("other") do
+            return nothing
+        end
+        nested_test("same") do
+            return nothing  # untested
+        end
+    end
+    @test_throws "two sibling tests have the same name: siblings/same" run_nested_tests()
+
+    # A runner that didn't create the run fails on its own failures.
+    run_directory = prepared_run(String[])
+    test_prefixes(["-r", run_directory])
+    nested_test("failing") do
+        @test true == false
+    end
+    @test_throws "NestedTests runner 2: failed" begin
+        println("Ignore the test failure:")
+        run_nested_tests()
+    end
+
+    # A runner that lost the race for the last top test ends the root in a fruitless pass.
+    prepared_run(["top"])
+    register_tree()
+    NestedTests.reset_runner_state!()
+    NestedTests.run_pass(NestedTests.Candidate(String[], true), 0.0, 0.0)
+    @test claimed_state(String[]) == (["top"], ".complete")
+    empty!(NestedTests.REGISTERED_TESTS)
+
+    test_prefixes(String[])
+    return nothing
+end
+
+edge_case_tests()
+
 # Starts several runners of one run in child processes, and returns whether each succeeded, and its output.
 function run_runners(script::String, count::Int)::Vector{Tuple{Bool, String}}
     script_path, script_io = mktemp()
@@ -999,9 +1107,8 @@ function run_runners(script::String, count::Int)::Vector{Tuple{Bool, String}}
     close(script_io)
     command = `$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) $(script_path)`
     outputs = [IOBuffer() for _ in 1:count]
-    processes = [
-        run(pipeline(ignorestatus(command); stdout = output, stderr = output); wait = false) for output in outputs
-    ]
+    processes =
+        [run(pipeline(ignorestatus(command); stdout = output, stderr = output); wait = false) for output in outputs]
     for process in processes
         wait(process)
     end
@@ -1037,12 +1144,20 @@ nested_test("runners") do
     for (is_success, output) in results
         @test is_success
         if !is_success
-            println(output)  # untested
+            println(output)
         end
     end
 
-    @test sort(readlines(log_path)) ==
-          ["$(top)/$(middle)/$(leaf)" for top in ("x", "y", "z") for middle in ("1", "2", "3") for leaf in ("p", "q", "r")]
+    expected_leaves = [
+        "$(top)/$(middle)/$(leaf)" for top in ("x", "y", "z") for middle in ("1", "2", "3") for leaf in ("p", "q", "r")
+    ]
+    @test sort(readlines(log_path)) == expected_leaves
+    if sort(readlines(log_path)) != expected_leaves
+        println("The leaves log: ", repr(read(log_path, String)))
+        for (_, output) in results
+            println("A runner's output: ", repr(output))
+        end
+    end
 
     cases = 0
     for (_, output) in results
@@ -1109,7 +1224,8 @@ nested_test("exit") do
     end
 
     nested_test("failed") do
-        is_success, output = run_script("using NestedTests; nested_test(() -> nothing, \"top\"); error(\"script error\")")
+        is_success, output =
+            run_script("using NestedTests; nested_test(() -> nothing, \"top\"); error(\"script error\")")
         @test !is_success
         @test occursin("ERROR: script error", output)
         @test !occursin("never ran", output)

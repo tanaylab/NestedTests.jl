@@ -12,6 +12,7 @@ export abort_on_first_failure
 using ArgParse
 using Logging
 using Printf
+using Random
 using Test
 
 ABORT_ON_FIRST_FAILURE::Bool = false
@@ -30,6 +31,10 @@ function abort_on_first_failure(abort::Bool)::Bool
 end
 
 RUN_PREFIXES::Vector{Vector{SubString{String}}} = Vector{SubString{String}}[]
+
+# The state of the global random number generator when the tests started to run. Every pass starts from it, so a test
+# sees the same random values in a full run, a prefix run and a parallel run.
+SAVED_RNG::Xoshiro = Xoshiro(0)
 FULL_NAME::String = ""
 const TEST_NAMES = String[]
 const THIS_TEST = Int[]
@@ -138,21 +143,20 @@ end
 
 function arguments_settings()::ArgParseSettings
     settings = ArgParseSettings(; prog = "runtests.jl", exc_handler = ArgParse.debug_handler)
-    @add_arg_table! settings begin
-        "--run", "-r"
-        arg_type = String
-        help = "create the parallel run directory, or join it if it already exists"
-        "--continue", "-c"
-        arg_type = String
-        help = "when creating the run, continue the older run in this directory"
-        "--expand", "-e"
-        action = :store_true
-        help = "with --continue, run the union of the older run's prefixes and these, or all with none"
-        "prefixes"
-        arg_type = String
-        nargs = '*'
-        help = "the prefixes of the tests to run"
-    end
+    add_arg_table!(
+        settings,
+        ["--run", "-r"],
+        Dict(:arg_type => String, :help => "create the parallel run directory, or join it if it already exists"),
+        ["--continue", "-c"],
+        Dict(:arg_type => String, :help => "when creating the run, continue the older run in this directory"),
+        ["--expand", "-e"],
+        Dict(
+            :action => :store_true,
+            :help => "with --continue, run the union of the older run's prefixes and these, or all with none",
+        ),
+        "prefixes",
+        Dict(:arg_type => String, :nargs => '*', :help => "the prefixes of the tests to run"),
+    )
     return settings
 end
 
@@ -170,7 +174,7 @@ function create_or_join_run(
     # The prefixes the arguments require the run to have, or `nothing` if they let a joiner inherit the run's.
     requested_prefixes = isempty(prefixes) ? nothing : prefixes
     run_prefixes = prefixes
-    if continue_directory != ""
+    if !isempty(continue_directory)
         older_prefixes = read_run_prefixes(continue_directory)
         if is_expanded
             is_full = isempty(prefixes) || isempty(older_prefixes)
@@ -203,12 +207,12 @@ function create_or_join_run(
     mkdir(joinpath(run_directory, "runners"))
     RUNNER_DIRECTORY = claim_runner_directory()
     IS_CREATOR = true
-    if continue_directory != ""
+    if !isempty(continue_directory)
         copy_passed_leaves(continue_directory, run_prefixes)
         write(joinpath(run_directory, "continue"), continue_directory * "\n")
     end
     temporary_path, temporary_io = mktemp(RUNNER_DIRECTORY)
-    write(temporary_io, join([prefix * "\n" for prefix in run_prefixes]))
+    write(temporary_io, join(String[prefix * "\n" for prefix in run_prefixes]))
     close(temporary_io)
     mv(temporary_path, joinpath(run_directory, "prefixes"))
 
@@ -250,7 +254,7 @@ function join_run(
 
     continue_path = joinpath(run_directory, "continue")
     run_continue_directory = isfile(continue_path) ? readchomp(continue_path) : ""
-    if continue_directory != "" && continue_directory != run_continue_directory
+    if !isempty(continue_directory) && continue_directory != run_continue_directory
         error(
             "NestedTests: the run $(run_directory) continues: $(run_continue_directory)\n" *
             "Give the same --continue, or none",
@@ -279,7 +283,7 @@ function check_continued_prefixes(
     if isempty(older_prefixes)
         return nothing
     end
-    older_prefixes_names = [split(older_prefix, "/") for older_prefix in older_prefixes]
+    older_prefixes_names = Vector{SubString{String}}[split(older_prefix, "/") for older_prefix in older_prefixes]
     for prefix in prefixes
         prefix_names = String.(split(prefix, "/"))
         if !any(
@@ -299,7 +303,7 @@ end
 # `.success`. A copied leaf is claimed and finished, and its parents exist with no end marker, so they are partial, and
 # the runners enter them for the rest. Nobody claimed the copies, so they don't count as test cases.
 function copy_passed_leaves(continue_directory::String, run_prefixes::Vector{String})::Nothing
-    prefixes_names = [split(prefix, "/") for prefix in run_prefixes]
+    prefixes_names = Vector{SubString{String}}[split(prefix, "/") for prefix in run_prefixes]
     older_claims_directory = joinpath(continue_directory, "claims")
     for (directory, _, files) in walkdir(older_claims_directory)
         if ".success" in files
@@ -351,6 +355,7 @@ end
 struct NodeState
     children::Vector{String}
     end_marker::String
+    NodeState(children::Vector{String}, end_marker::String) = new(children, end_marker)
 end
 
 # Reads a node's children and end marker with one listing. Other names that start with `.` are skipped, such as the
@@ -386,6 +391,7 @@ MirrorNode() = MirrorNode(Dict{String, MirrorNode}(), false, false, false, false
 struct Candidate
     names::Vector{String}
     is_likely::Bool
+    Candidate(names::Vector{String}, is_likely::Bool) = new(names, is_likely)
 end
 
 # This runner's mirror of the claims tree, from the root.
@@ -453,8 +459,9 @@ end
 # Releases this runner's lock, if it holds one.
 function unlock_runner_directory()::Nothing
     global RUNNER_LOCK_IO
-    if RUNNER_LOCK_IO !== nothing
-        close(RUNNER_LOCK_IO)
+    lock_io = RUNNER_LOCK_IO
+    if lock_io !== nothing
+        close(lock_io)
         RUNNER_LOCK_IO = nothing
     end
     return nothing
@@ -569,12 +576,14 @@ struct RunTimings
     positions::Dict{String, Int}
 end
 
-RunTimings() = RunTimings(
-    Dict{String, SegmentTimes}(),
-    Dict{String, SegmentTimes}(),
-    Dict{String, SegmentTimes}(),
-    Dict{String, Int}(),
-)
+function RunTimings()
+    return RunTimings(
+        Dict{String, SegmentTimes}(),
+        Dict{String, SegmentTimes}(),
+        Dict{String, SegmentTimes}(),
+        Dict{String, Int}(),
+    )
+end
 
 # The measurements of the older runs. For each path, the newest run that measured it.
 PRIOR_TIMINGS::RunTimings = RunTimings()
@@ -783,7 +792,7 @@ function print_status_if_due()::Nothing
             return nothing  # untested
         end
         printed_paths = isfile(progress_path) ? Set(readlines(progress_path)) : Set{String}()
-        new_failed_paths = sort!([path for path in RUN_FAILED_PATHS if !(path in printed_paths)])
+        new_failed_paths = sort!(String[path for path in RUN_FAILED_PATHS if !(path in printed_paths)])
         open(progress_path, "a") do io
             for path in new_failed_paths
                 print_terminal_line("Failed: $(path)")
@@ -804,15 +813,11 @@ end
 # the leaves it estimates (those with a `self`), and the expected time left: the prior's time for the estimated leaves
 # that haven't ended, divided by the running runners.
 function status_text()::String
-    estimated_paths = [path for path in keys(PRIOR_TIMINGS.selfs) if matches_prefixes(String.(split(path, "/")))]
+    estimated_paths = String[path for path in keys(PRIOR_TIMINGS.selfs) if matches_prefixes(String.(split(path, "/")))]
     running = count(runner -> !(runner in EXITED_RUNNERS), readdir(joinpath(RUN_DIRECTORY, "runners")))
     elapsed_seconds = time() - stat(joinpath(RUN_DIRECTORY, "prefixes")).ctime
 
-    parts = [
-        "$(length(RUN_PASSED_PATHS)) passed",
-        "$(length(RUN_FAILED_PATHS)) failed",
-        "$(running) running",
-    ]
+    parts = ["$(length(RUN_PASSED_PATHS)) passed", "$(length(RUN_FAILED_PATHS)) failed", "$(running) running"]
     if !isempty(estimated_paths)
         push!(parts, "of ~$(length(estimated_paths)) estimated")
     end
@@ -861,7 +866,7 @@ function refresh_mirror!(node::MirrorNode, names::Vector{String}, candidates::Ve
                 node.children[child_name] = MirrorNode(Dict{String, MirrorNode}(), true, false, false, false)
             end
         end
-        if state.end_marker != ""
+        if !isempty(state.end_marker)
             node.is_ended = true
             node.is_complete = true
         end
@@ -894,8 +899,8 @@ function refresh_mirror!(node::MirrorNode, names::Vector{String}, candidates::Ve
     return nothing
 end
 
-# Adds the children that timings name to the mirror, unclaimed. A complete node gets no new children, so a test the prior
-# knows, but the run doesn't register, is never expected.
+# Adds the children that timings name to the mirror, unclaimed. A complete node gets no new children, so a test the
+# prior knows, but the run doesn't register, is never expected.
 function learn_children!(paths::AbstractVector{String})::Nothing
     for path in paths
         node = MIRROR
@@ -1087,13 +1092,10 @@ function run_parallel_tests()::Nothing
     log_path = joinpath(RUNNER_DIRECTORY, "log")
     status = "error"
     try
-        open(log_path, "a") do log_io
-            redirect_stdout(log_io) do
-                redirect_stderr(log_io) do
-                    with_logger(ConsoleLogger(log_io)) do
-                        status = run_passes()
-                        return nothing
-                    end
+        status = open(log_path, "a") do log_io
+            return redirect_stdout(log_io) do
+                return redirect_stderr(log_io) do
+                    return with_logger(run_passes, ConsoleLogger(log_io))
                 end
             end
         end
@@ -1285,6 +1287,18 @@ struct ReportPass
     ended_path::String
     end_marker::String
     segments::Vector{Tuple{String, String, Float64, Bool}}
+    function ReportPass(
+        start_time::Float64,
+        end_time::Float64,
+        is_claim::Bool,
+        predicted_seconds::Float64,
+        reach_seconds::Float64,
+        ended_path::String,
+        end_marker::String,
+        segments::Vector{Tuple{String, String, Float64, Bool}},
+    )
+        return new(start_time, end_time, is_claim, predicted_seconds, reach_seconds, ended_path, end_marker, segments)
+    end
 end
 
 # A duration for the report: tenths of a second under a minute, otherwise minutes and seconds.
@@ -1313,7 +1327,7 @@ function report_lines(cases::Int, end_time::Float64)::Vector{String}
     for runner in readdir(runners_directory)
         timings_path = joinpath(runners_directory, runner, "timings.tsv")
         if !isfile(timings_path)
-            continue  # untested
+            continue
         end
         segments = Tuple{String, String, Float64, Bool}[]
         last_pass_end_time = nothing
@@ -1334,7 +1348,7 @@ function report_lines(cases::Int, end_time::Float64)::Vector{String}
                     parse(Float64, columns[3]),
                     columns[4] == "claim",
                     parse(Float64, columns[7]),
-                    columns[9] == "" ? 0.0 : parse(Float64, columns[9]),
+                    isempty(columns[9]) ? 0.0 : parse(Float64, columns[9]),
                     String(columns[10]),
                     String(columns[11]),
                     segments,
@@ -1371,9 +1385,9 @@ function report_lines(cases::Int, end_time::Float64)::Vector{String}
     # A parent's first end-proof pass is work. A second one, or a pass that ended nothing, is waste.
     is_waste = falses(length(passes))
     proven_paths = Set{String}()
-    for index in sortperm([pass.end_time for pass in passes])
+    for index in sortperm(Float64[pass.end_time for pass in passes])
         pass = passes[index]
-        if pass.end_marker == ""
+        if isempty(pass.end_marker)
             is_waste[index] = true
         elseif !pass.is_claim
             is_waste[index] = pass.ended_path in proven_paths
@@ -1413,11 +1427,14 @@ function report_lines(cases::Int, end_time::Float64)::Vector{String}
 
     sort!(last_pass_end_times)
     tail_seconds = length(last_pass_end_times) < 2 ? 0.0 : last_pass_end_times[end] - last_pass_end_times[end - 1]
-    last_path = isempty(passes) ? "" : passes[argmax([pass.end_time for pass in passes])].ended_path
+    last_path = isempty(passes) ? "" : passes[argmax(Float64[pass.end_time for pass in passes])].ended_path
 
-    ratios = sort!([
-        pass.reach_seconds / pass.predicted_seconds for pass in passes if pass.is_claim && pass.predicted_seconds > 0
-    ])
+    ratios = sort!(
+        Float64[
+            pass.reach_seconds / pass.predicted_seconds for
+            pass in passes if pass.is_claim && pass.predicted_seconds > 0
+        ],
+    )
     ratio_text = if isempty(ratios)
         "no predictions"
     else
@@ -1443,8 +1460,8 @@ function report_lines(cases::Int, end_time::Float64)::Vector{String}
     ]
 end
 
-# Deletes the older runs beside this one that this run's prefixes cover. A run is older by the `ctime` of its `prefixes`.
-# A run still going, with no `status` and a live runner, is kept.
+# Deletes the older runs beside this one that this run's prefixes cover. A run is older by the `ctime` of its
+# `prefixes`. A run still going, with no `status` and a live runner, is kept.
 function prune_older_runs()::Nothing
     parent_directory = dirname(RUN_DIRECTORY)
     run_prefixes = read_run_prefixes(RUN_DIRECTORY)
@@ -1475,7 +1492,7 @@ function does_cover(prefixes::Vector{String}, older_prefixes::Vector{String})::B
     if isempty(older_prefixes)
         return false
     end
-    prefixes_names = [split(prefix, "/") for prefix in prefixes]
+    prefixes_names = Vector{SubString{String}}[split(prefix, "/") for prefix in prefixes]
     return all(older_prefixes) do older_prefix
         older_names = String.(split(older_prefix, "/"))
         return any(
@@ -1512,6 +1529,7 @@ function run_pass(candidate::Candidate, cost::Float64, subtracted_seconds::Float
 
     PASS_PATH = path
     DEPTH = 1
+    copy!(Random.default_rng(), SAVED_RNG)  # NOFLOSS
     PASS_START_TIME = time()
     PASS_START_NS = time_ns()
     PASS_REACH_SECONDS = NaN
@@ -1544,7 +1562,7 @@ function run_pass(candidate::Candidate, cost::Float64, subtracted_seconds::Float
         empty!(SEGMENT_STARTS_NS)
         empty!(CHILD_POSITIONS)
         FULL_NAME = ""  # NOLINT
-        DEPTH = 0
+        DEPTH = 0  # NOLINT
         write_timing_lines(
             join(
                 [
@@ -1558,7 +1576,7 @@ function run_pass(candidate::Candidate, cost::Float64, subtracted_seconds::Float
                     @sprintf("%.6f", subtracted_seconds),
                     isnan(PASS_REACH_SECONDS) ? "" : @sprintf("%.6f", PASS_REACH_SECONDS),
                     PASS_ENDED_PATH,
-                    lstrip(PASS_END_MARKER, '.'),
+                    String(lstrip(PASS_END_MARKER, '.')),
                 ],
                 "\t",
             ),
@@ -1616,7 +1634,7 @@ function parallel_nested_test(code::Function, name::AbstractString)::Nothing
         push!(FAILED_PATHS, join(names, "/"))
     finally
         pop!(TEST_NAMES)
-        FULL_NAME = join(TEST_NAMES, "/")
+        FULL_NAME = join(TEST_NAMES, "/")  # NOLINT
         DEPTH -= 1
         pop!(SIBLINGS_NAMES)
         pop!(CALLED_CHILD)
@@ -1715,7 +1733,7 @@ function nested_test(code::Function, name::AbstractString)::Nothing
             error("NestedTests: two top-level tests have the same name: $(name)")
         end
         push!(REGISTERED_TESTS, String(name) => code)
-    elseif RUN_DIRECTORY != ""
+    elseif !isempty(RUN_DIRECTORY)
         parallel_nested_test(code, name)
     else
         deep_nested_test(code, name)
@@ -1740,7 +1758,10 @@ runner that created the run then waits for the others, prints one line per top-l
 that didn't pass, and fails if the run did.
 """
 function run_nested_tests()::Nothing
-    if RUN_DIRECTORY != ""
+    global SAVED_RNG
+    SAVED_RNG = copy(Random.default_rng())  # NOFLOSS
+
+    if !isempty(RUN_DIRECTORY)
         try
             run_parallel_tests()
         finally
@@ -1817,6 +1838,7 @@ function top_nested_test(code::Function, name::AbstractString)::Nothing
 
         while NEXT_TEST[1] < 2 && (!ABORT_ON_FIRST_FAILURE || ERRORS == 0)
             @debug "Look for next test..."
+            copy!(Random.default_rng(), SAVED_RNG)  # NOFLOSS
             THIS_TEST[1] = 0
             empty!(SIBLINGS_NAMES)
             push!(SIBLINGS_NAMES, Set{String}())
@@ -1824,7 +1846,7 @@ function top_nested_test(code::Function, name::AbstractString)::Nothing
                 deep_nested_test(code, name)
             catch exception
                 if !(exception isa DoneNestedTestException)
-                    rethrow(exception)  # untested
+                    rethrow(exception)
                 end
                 if exception.is_case
                     CASES += 1
