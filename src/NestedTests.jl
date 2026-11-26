@@ -37,9 +37,25 @@ DEPTH::Int = 0
 CASES::Int = 0
 ERRORS::Int = 0
 
+# The names of the siblings seen at each depth in the current pass, to catch two siblings with the same name.
+const SIBLINGS_NAMES = Set{String}[]
+
 # Thrown when a node ends, to end the pass. A node that `test_prefixes` filtered out doesn't count as a test case.
 struct DoneNestedTestException <: Exception
     is_case::Bool
+end
+
+# Fails unless the name can be a claim directory. A name can't be empty, start with `.`, or contain `/`, a tab or a
+# newline. This applies in serial runs too, so a test can't pass serially and then fail in parallel.
+function check_test_name(name::AbstractString, parent_names::Vector{String})::Nothing
+    if isempty(name) || startswith(name, ".") || any(character -> character in ('/', '\t', '\n'), name)
+        location = isempty(parent_names) ? "" : " in: $(join(parent_names, "/"))"
+        error(
+            "NestedTests: invalid test name: $(repr(name))$(location)\n" *
+            "A test name can't be empty, start with `.`, or contain `/`, a tab or a newline",
+        )
+    end
+    return nothing
 end
 
 # The absolute path of the parallel run directory, or empty for a serial run.
@@ -144,6 +160,7 @@ function create_or_join_run(
         rethrow(exception)
     end
 
+    mkdir(joinpath(run_directory, "claims"))
     if continue_directory != ""
         write(joinpath(run_directory, "continue"), continue_directory * "\n")
     end
@@ -224,6 +241,68 @@ function check_continued_prefixes(
     return nothing
 end
 
+# The end markers of a node: a leaf that ran to its end, a non-leaf that ran to its end, and a node that failed.
+const END_MARKERS = (".success", ".complete", ".fail")
+
+# The claim directory of a node, given the names on its path.
+function claim_path(names::Vector{String})::String
+    return joinpath(RUN_DIRECTORY, "claims", names...)
+end
+
+# Claims a node by creating its directory. Returns whether this runner got the claim. It doesn't if another runner
+# claimed the node first. Any other failure of the file system is an error.
+function claim_node(names::Vector{String})::Bool
+    try
+        mkdir(claim_path(names))
+        return true
+    catch exception
+        if !(exception isa Base.IOError)
+            rethrow(exception)  # untested
+        end
+        if exception.code == Base.UV_EEXIST
+            return false
+        end
+        error(
+            "NestedTests: the file system rejected the claim of the test: $(join(names, "/"))\n" *
+            sprint(showerror, exception),
+        )
+    end
+end
+
+# Ends a node, with one of the `END_MARKERS`.
+function end_node(names::Vector{String}, end_marker::String)::Nothing
+    @assert end_marker in END_MARKERS
+    touch(joinpath(claim_path(names), end_marker))
+    return nothing
+end
+
+# A node in the claims tree: the children claimed so far, in no particular order, and its end marker, or empty.
+struct NodeState
+    children::Vector{String}
+    end_marker::String
+end
+
+# Reads a node's children and end marker with one listing. Other names that start with `.` are skipped, such as the
+# `.nfs...` files that NFS leaves behind.
+function node_state(names::Vector{String})::NodeState
+    children = String[]
+    end_marker = ""
+    for entry in readdir(claim_path(names))
+        if !startswith(entry, ".")
+            push!(children, entry)
+        elseif entry in END_MARKERS
+            end_marker = entry
+        end
+    end
+    return NodeState(children, end_marker)
+end
+
+# Whether a node ended, and each of its claimed children is finished too.
+function is_finished(names::Vector{String})::Bool
+    state = node_state(names)
+    return state.end_marker != "" && all(is_finished(vcat(names, [child])) for child in state.children)
+end
+
 """
     test_name()::String
 
@@ -268,6 +347,10 @@ A top-level `nested_test` doesn't run its test. It registers it, and [`run_neste
 """
 function nested_test(code::Function, name::AbstractString)::Nothing
     if DEPTH == 0
+        check_test_name(name, String[])
+        if any(registered_name == name for (registered_name, _) in REGISTERED_TESTS)
+            error("NestedTests: two top-level tests have the same name: $(name)")
+        end
         push!(REGISTERED_TESTS, String(name) => code)
     else
         deep_nested_test(code, name)
@@ -353,6 +436,8 @@ function top_nested_test(code::Function, name::AbstractString)::Nothing
         while NEXT_TEST[1] < 2 && (!ABORT_ON_FIRST_FAILURE || ERRORS == 0)
             @debug "Look for next test..."
             THIS_TEST[1] = 0
+            empty!(SIBLINGS_NAMES)
+            push!(SIBLINGS_NAMES, Set{String}())
             try
                 deep_nested_test(code, name)
             catch exception
@@ -383,6 +468,7 @@ function top_nested_test(code::Function, name::AbstractString)::Nothing
         empty!(TEST_NAMES)
         empty!(NEXT_TEST)
         empty!(THIS_TEST)
+        empty!(SIBLINGS_NAMES)
         DEPTH = 0
         CASES = 0  # NOLINT
         ERRORS = 0  # NOLINT
@@ -403,6 +489,12 @@ function deep_nested_test(code::Function, name::AbstractString)::Nothing
     end
     @assert length(NEXT_TEST) >= DEPTH
 
+    check_test_name(name, TEST_NAMES)
+    if name in SIBLINGS_NAMES[DEPTH]
+        error("NestedTests: two sibling tests have the same name: $(join(vcat(TEST_NAMES, [name]), "/"))")
+    end
+    push!(SIBLINGS_NAMES[DEPTH], String(name))
+
     push!(TEST_NAMES, name)
     FULL_NAME = join(TEST_NAMES, "/")
 
@@ -420,6 +512,7 @@ function deep_nested_test(code::Function, name::AbstractString)::Nothing
 
     DEPTH += 1
     push!(THIS_TEST, 0)
+    push!(SIBLINGS_NAMES, Set{String}())
 
     is_done = false
     is_case = true
@@ -441,6 +534,7 @@ function deep_nested_test(code::Function, name::AbstractString)::Nothing
     finally
         pop!(TEST_NAMES)
         pop!(THIS_TEST)
+        pop!(SIBLINGS_NAMES)
         DEPTH -= 1
 
         if is_done

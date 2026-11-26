@@ -238,7 +238,7 @@ function arguments_tests()::Nothing
     @test NestedTests.CONTINUE_DIRECTORY == ""
     @test read(joinpath(run_directory, "prefixes"), String) == "a/b\n"
     @test !ispath(joinpath(run_directory, "continue"))
-    @test readdir(run_directory) == ["prefixes"]
+    @test readdir(run_directory) == ["claims", "prefixes"]
 
     test_prefixes(["--run", run_directory])
     @test NestedTests.RUN_PREFIXES == [["a", "b"]]
@@ -309,6 +309,81 @@ function arguments_tests()::Nothing
 end
 
 arguments_tests()
+
+for name in ["", ".hidden", "a/b", "a\tb", "a\nb"]
+    @test_throws "NestedTests: invalid test name: $(repr(name))" nested_test(() -> nothing, name)
+end
+
+nested_test("-allowed !names ~with (odd) [characters]?") do
+    nested_test("invalid") do
+        nested_test("a/b") do
+            return nothing
+        end
+    end
+end
+@test_throws "NestedTests: invalid test name: \"a/b\" in: -allowed !names ~with (odd) [characters]?/invalid" begin
+    run_nested_tests()
+end
+
+nested_test("duplicate") do
+    return nothing
+end
+@test_throws "NestedTests: two top-level tests have the same name: duplicate" nested_test(() -> nothing, "duplicate")
+run_nested_tests()
+
+nested_test("siblings") do
+    nested_test("same") do
+        return nothing
+    end
+    nested_test("other") do
+        return nothing
+    end
+    nested_test("same") do
+        return nothing
+    end
+end
+@test_throws "NestedTests: two sibling tests have the same name: siblings/same" run_nested_tests()
+
+# The children and the end marker of a node.
+function claimed_state(names::Vector{String})::Tuple{Vector{String}, String}
+    state = NestedTests.node_state(names)
+    return (sort(state.children), state.end_marker)
+end
+
+# The claims are internal, so these call them directly, in a run directory that no runner uses.
+function claims_tests()::Nothing
+    test_prefixes(["-r", joinpath(mktempdir(), "run")])
+
+    @test NestedTests.claim_node(["top"])
+    @test !NestedTests.claim_node(["top"])
+    @test NestedTests.claim_node(["top", "child"])
+    @test claimed_state(String[]) == (["top"], "")
+
+    touch(joinpath(NestedTests.claim_path(["top"]), ".nfs0123"))
+    @test claimed_state(["top"]) == (["child"], "")
+    @test !NestedTests.is_finished(["top"])
+
+    NestedTests.end_node(["top", "child"], ".success")
+    @test claimed_state(["top", "child"]) == (String[], ".success")
+    @test !NestedTests.is_finished(["top"])
+
+    NestedTests.end_node(["top"], ".complete")
+    @test NestedTests.is_finished(["top"])
+
+    @test NestedTests.claim_node(["top", "late"])
+    @test !NestedTests.is_finished(["top"])
+    NestedTests.end_node(["top", "late"], ".fail")
+    @test NestedTests.is_finished(["top"])
+
+    @test_throws "NestedTests: the file system rejected the claim of the test: top/$("x" ^ 300)" begin
+        NestedTests.claim_node(["top", "x"^300])
+    end
+
+    test_prefixes(String[])
+    return nothing
+end
+
+claims_tests()
 
 # Runs a script in a fresh Julia process, and returns whether it succeeded, and its output.
 function run_script(script::String)::Tuple{Bool, String}
