@@ -440,9 +440,11 @@ function pass_tests()::Nothing
     @test ran_names == ["top/b"]
     @test NestedTests.CLAIMED_CASES == Dict("top" => 2)
 
+    # A claim the code never reaches, such as one copied from an older run, is stale: skipped, not an error.
     prepared_run(["top/ghost/child"])
     register_tree()
-    @test_throws "NestedTests: the test tree changed during the run: top/ghost wasn't reached" run_nested_tests()
+    run_nested_tests()
+    @test ran_names == ["top/a", "top/b", "top/c"]
 
     prepared_run(String[])
     nested_test("failing") do
@@ -720,6 +722,82 @@ function dead_runner_tests()::Nothing
 end
 
 dead_runner_tests()
+
+# Writes an older run with prefixes and end markers, as `"path" => ".marker"` pairs.
+function write_claimed_run(
+    run_directory::String,
+    prefixes::Vector{String},
+    markers::Vector{Pair{String, String}},
+)::Nothing
+    write(joinpath(mkpath(run_directory), "prefixes"), join(prefixes .* "\n"))
+    for (path, marker) in markers
+        touch(joinpath(mkpath(joinpath(run_directory, "claims", path)), marker))
+    end
+    return nothing
+end
+
+function continue_tests()::Nothing
+    base_directory = mktempdir()
+    older_directory = joinpath(base_directory, "older")
+    write_claimed_run(
+        older_directory,
+        String[],
+        [
+            "top" => ".complete",
+            "top/a" => ".success",
+            "top/b" => ".fail",
+            "top/gone/leaf" => ".success",
+            "other/x" => ".success",
+        ],
+    )
+
+    run_directory = joinpath(base_directory, "continued")
+    test_prefixes(["-r", run_directory, "-c", older_directory])
+    @test claimed_state(String[]) == (["other", "top"], "")
+    @test claimed_state(["top"]) == (["a", "gone"], "")
+    @test claimed_state(["top", "a"]) == (String[], ".success")
+
+    empty!(ran_names)
+    register_tree()
+    run_nested_tests()
+    @test ran_names == ["top/b", "top/c"]
+    @test NestedTests.CLAIMED_CASES == Dict("top" => 2)
+
+    test_prefixes(["-r", joinpath(base_directory, "filtered"), "-c", older_directory, "top"])
+    @test claimed_state(String[]) == (["top"], "")
+
+    partial_directory = joinpath(base_directory, "partial")
+    write_claimed_run(partial_directory, ["top/a"], ["top/a" => ".success"])
+
+    expanded_directory = joinpath(base_directory, "expanded")
+    arguments = ["-r", expanded_directory, "-c", partial_directory, "-e", "top/b", "top/a"]
+    test_prefixes(arguments)
+    @test read(joinpath(expanded_directory, "prefixes"), String) == "top/a\ntop/b\n"
+    test_prefixes(arguments)
+    @test NestedTests.RUN_PREFIXES == [["top", "a"], ["top", "b"]]
+    @test_throws "This runner requested: top/a top/c" test_prefixes([
+        "-r",
+        expanded_directory,
+        "-c",
+        partial_directory,
+        "--expand",
+        "top/c",
+    ])
+
+    full_directory = joinpath(base_directory, "full")
+    test_prefixes(["-r", full_directory, "-c", partial_directory, "--expand"])
+    @test read(joinpath(full_directory, "prefixes"), String) == ""
+
+    test_prefixes(["-r", joinpath(base_directory, "unprefixed"), "-c", older_directory, "-e", "top/b"])
+    @test isempty(NestedTests.RUN_PREFIXES)
+
+    @test_throws "NestedTests: --expand requires --continue" test_prefixes(["-r", joinpath(base_directory, "no"), "-e"])
+
+    test_prefixes(String[])
+    return nothing
+end
+
+continue_tests()
 
 # Starts several runners of one run in child processes, and returns whether each succeeded, and its output.
 function run_runners(script::String, count::Int)::Vector{Tuple{Bool, String}}

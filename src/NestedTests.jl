@@ -78,8 +78,11 @@ The flags are:
 
   - `-r <dir>` or `--run <dir>`: create the parallel run directory `<dir>`, or join it if it already exists. Without
     it, the tests run serially, in this process.
-  - `-c <dir>` or `--continue <dir>`: when creating the run, continue the older run in `<dir>`. With no prefixes, the
-    run inherits the older run's prefixes. Otherwise, each prefix must lie inside one of the older run's prefixes.
+  - `-c <dir>` or `--continue <dir>`: when creating the run, continue the older run in `<dir>`. The tests that passed
+    in it don't run again. With no prefixes, the run inherits the older run's prefixes. Otherwise, each prefix must lie
+    inside one of the older run's prefixes.
+  - `-e` or `--expand`: with `--continue`, grow the older run's tests. The run covers the union of the older run's
+    prefixes and the given ones, or all the tests if there are none.
   - `--`: ends the flags. Every argument after it is a prefix, even if it starts with `-`.
 
 An unknown flag is an error. The prefixes must be given together, either before the flags or after them. A relative
@@ -98,12 +101,16 @@ function test_prefixes(arguments::Vector{String})::Nothing
     prefixes = parsed_arguments["prefixes"]::Vector{String}
     run_directory = parsed_arguments["run"]::Union{String, Nothing}
     continue_directory = parsed_arguments["continue"]::Union{String, Nothing}
+    is_expanded = parsed_arguments["expand"]::Bool
 
     unlock_runner_directory()
     RUN_DIRECTORY = ""
     CONTINUE_DIRECTORY = ""
     RUNNER_DIRECTORY = ""
 
+    if is_expanded && continue_directory === nothing
+        error("NestedTests: --expand requires --continue")
+    end
     if run_directory === nothing
         if continue_directory !== nothing
             error("NestedTests: --continue requires --run")
@@ -115,6 +122,7 @@ function test_prefixes(arguments::Vector{String})::Nothing
             RUN_DIRECTORY,
             continue_directory === nothing ? "" : abspath(continue_directory),
             prefixes,
+            is_expanded,
         )
     end
 
@@ -131,6 +139,9 @@ function arguments_settings()::ArgParseSettings
         "--continue", "-c"
         arg_type = String
         help = "when creating the run, continue the older run in this directory"
+        "--expand", "-e"
+        action = :store_true
+        help = "with --continue, run the union of the older run's prefixes and these, or all with none"
         "prefixes"
         arg_type = String
         nargs = '*'
@@ -145,13 +156,20 @@ function create_or_join_run(
     run_directory::String,
     continue_directory::String,
     prefixes::Vector{String},
+    is_expanded::Bool,
 )::Tuple{Vector{String}, String}
     global RUNNER_DIRECTORY
 
+    # The prefixes the arguments require the run to have, or `nothing` if they let a joiner inherit the run's.
+    requested_prefixes = isempty(prefixes) ? nothing : prefixes
     run_prefixes = prefixes
     if continue_directory != ""
         older_prefixes = read_run_prefixes(continue_directory)
-        if isempty(prefixes)
+        if is_expanded
+            is_full = isempty(prefixes) || isempty(older_prefixes)
+            requested_prefixes = is_full ? String[] : unique(vcat(older_prefixes, prefixes))
+            run_prefixes = requested_prefixes
+        elseif isempty(prefixes)
             run_prefixes = older_prefixes
         else
             check_continued_prefixes(continue_directory, older_prefixes, prefixes)
@@ -163,7 +181,7 @@ function create_or_join_run(
         mkdir(run_directory)
     catch exception
         if exception isa Base.IOError && exception.code == Base.UV_EEXIST
-            return join_run(run_directory, continue_directory, prefixes)
+            return join_run(run_directory, continue_directory, requested_prefixes)
         end
         rethrow(exception)
     end
@@ -172,6 +190,7 @@ function create_or_join_run(
     mkdir(joinpath(run_directory, "runners"))
     RUNNER_DIRECTORY = claim_runner_directory()
     if continue_directory != ""
+        copy_passed_leaves(continue_directory, run_prefixes)
         write(joinpath(run_directory, "continue"), continue_directory * "\n")
     end
     temporary_path, temporary_io = mktemp(RUNNER_DIRECTORY)
@@ -187,7 +206,7 @@ end
 function join_run(
     run_directory::String,
     continue_directory::String,
-    prefixes::Vector{String},
+    requested_prefixes::Union{Vector{String}, Nothing},
 )::Tuple{Vector{String}, String}
     global RUNNER_DIRECTORY
 
@@ -207,9 +226,10 @@ function join_run(
     end
 
     run_prefixes = read_run_prefixes(run_directory)
-    if !isempty(prefixes) && prefixes != run_prefixes
+    if requested_prefixes !== nothing && requested_prefixes != run_prefixes
         error(
             "NestedTests: the run $(run_directory) has the prefixes: $(join(run_prefixes, " "))\n" *
+            "This runner requested: $(join(requested_prefixes, " "))\n" *
             "Give the same prefixes, or none",
         )
     end
@@ -256,6 +276,23 @@ function check_continued_prefixes(
                 "NestedTests: the prefix $(prefix) is not inside the prefixes of the continued run " *
                 "$(continue_directory): $(join(older_prefixes, " "))",
             )
+        end
+    end
+    return nothing
+end
+
+# Copies each leaf that passed in the older run, and that the run's prefixes cover, into the new claims tree, with its
+# `.success`. A copied leaf is claimed and finished, and its parents exist with no end marker, so they are partial, and
+# the runners enter them for the rest. Nobody claimed the copies, so they don't count as test cases.
+function copy_passed_leaves(continue_directory::String, run_prefixes::Vector{String})::Nothing
+    prefixes_names = [split(prefix, "/") for prefix in run_prefixes]
+    older_claims_directory = joinpath(continue_directory, "claims")
+    for (directory, _, files) in walkdir(older_claims_directory)
+        if ".success" in files
+            names = String.(splitpath(relpath(directory, older_claims_directory)))
+            if isempty(prefixes_names) || any(matches_prefix(names, prefix_names) for prefix_names in prefixes_names)
+                touch(joinpath(mkpath(claim_path(names)), ".success"))
+            end
         end
     end
     return nothing
@@ -479,6 +516,18 @@ function write_timing_lines(lines::String...)::Nothing
     return nothing
 end
 
+# Marks a node that its parent's code didn't reach, and everything under it, as ended in this runner's mirror. Such a
+# node is stale: a copied claim of an older run, for a test the code no longer has. No end marker is written, so each
+# runner learns it with one pass.
+function mark_stale!(node::MirrorNode)::Nothing
+    node.is_ended = true
+    node.is_complete = true
+    for child in values(node.children)
+        mark_stale!(child)
+    end
+    return nothing
+end
+
 # The mirror node of a path, created as needed.
 function mirror_node(names::Vector{String})::MirrorNode
     node = MIRROR
@@ -669,12 +718,18 @@ end
 # Updates the mirror of a node and of its unfinished claimed descendants, and collects the candidates. Lists only the
 # claimed nodes that haven't ended. A candidate is a claimed node that hasn't ended, and either is complete with an
 # unclaimed child (it surely has free work), or is partial: it has a claimed child. A partial node likely has free work
-# when the timings name an unclaimed child of it. A complete node with no unclaimed child has ended.
+# when the timings name an unclaimed child of it. A complete node with no unclaimed child has ended. A complete node
+# takes no new children from the listing, so a copied claim of a test the run doesn't register is ignored.
 function refresh_mirror!(node::MirrorNode, names::Vector{String}, candidates::Vector{Candidate})::Nothing
     if !node.is_ended
         state = node_state(names)
         for child_name in state.children
-            get!(MirrorNode, node.children, child_name).is_claimed = true
+            child = get(node.children, child_name, nothing)
+            if child !== nothing
+                child.is_claimed = true
+            elseif !node.is_complete
+                node.children[child_name] = MirrorNode(Dict{String, MirrorNode}(), true, false, false, false)
+            end
         end
         if state.end_marker != ""
             node.is_ended = true
@@ -967,12 +1022,13 @@ function run_pass(candidate::Candidate, cost::Float64, subtracted_seconds::Float
             parallel_nested_test(code, name)
         end
         if !isempty(path)
-            error("NestedTests: the test tree changed during the run: $(join(path, "/")) wasn't reached")
+            mark_stale!(mirror_node(path[1:1]))  # untested
+        else
+            record_segment("after", String[], time_ns() - SEGMENT_STARTS_NS[end])
+            end_node(String[], ".complete")
+            MIRROR.is_ended = true
+            PASS_END_MARKER = ".complete"
         end
-        record_segment("after", String[], time_ns() - SEGMENT_STARTS_NS[end])
-        end_node(String[], ".complete")
-        MIRROR.is_ended = true
-        PASS_END_MARKER = ".complete"
     catch exception
         if !(exception isa DoneNestedTestException)
             rethrow(exception)
@@ -1039,13 +1095,15 @@ function parallel_nested_test(code::Function, name::AbstractString)::Nothing
     push!(CHILD_POSITIONS, 0)
 
     end_marker = ""
+    stale_names = nothing
     try
         code()
         if length(names) < length(PASS_PATH)
-            error("NestedTests: the test tree changed during the run: $(join(PASS_PATH, "/")) wasn't reached")
+            stale_names = PASS_PATH[1:(length(names) + 1)]
+        else
+            record_segment(CALLED_CHILD[end] ? "after" : "self", names, time_ns() - SEGMENT_STARTS_NS[end])
+            end_marker = CALLED_CHILD[end] ? ".complete" : ".success"
         end
-        record_segment(CALLED_CHILD[end] ? "after" : "self", names, time_ns() - SEGMENT_STARTS_NS[end])
-        end_marker = CALLED_CHILD[end] ? ".complete" : ".success"
     catch exception
         if !(exception isa Test.FallbackTestSetException)
             rethrow(exception)
@@ -1060,6 +1118,11 @@ function parallel_nested_test(code::Function, name::AbstractString)::Nothing
         pop!(CALLED_CHILD)
         pop!(SEGMENT_STARTS_NS)
         pop!(CHILD_POSITIONS)
+    end
+
+    if stale_names !== nothing
+        mark_stale!(mirror_node(stale_names))
+        return throw(DoneNestedTestException(false))
     end
 
     end_node(names, end_marker)
