@@ -878,6 +878,58 @@ end
 
 prune_tests()
 
+function status_tests()::Nothing
+    parent_directory = mktempdir()
+    write_older_run(
+        joinpath(parent_directory, "old"),
+        [[
+            "before\ttop\t1\t1.0\tcold",
+            "before\ttop/a\t1\t60.0\tcold",
+            "self\ttop/a\t120.0\tcold",
+            "before\ttop/b\t2\t1.0\tcold",
+            "self\ttop/b\t1.0\tcold",
+        ]],
+    )
+    run_directory = joinpath(parent_directory, "current")
+    test_prefixes(["-r", run_directory])
+    other_directory = mkpath(joinpath(run_directory, "runners", "2"))
+    write(joinpath(other_directory, "timings.tsv"), "pass\t1.0\t2.0\tclaim\t\tlikely\t0\t0\t0.1\ttop/a\tfail\n")
+    progress_path = joinpath(run_directory, "progress")
+
+    # Each call prints to the terminal it captures, after reading the run's timings again.
+    function printed_status(times::Int)::String
+        return printed_by() do
+            NestedTests.reset_runner_state!()
+            NestedTests.load_prior_timings!()
+            NestedTests.refresh_run_timings!()
+            for _ in 1:times
+                NestedTests.print_status_if_due()
+            end
+            return nothing
+        end
+    end
+
+    # The prior estimates 2 leaves, and `top/a` failed. `top/b` is left: 2 seconds for 2 running runners.
+    printed = printed_status(2)
+    @test count("Failed: top/a", printed) == 1
+    @test count(r"0 passed, 1 failed, 2 running, of ~2 estimated, \d+s elapsed, ETA 1s", printed) == 1
+    @test readlines(progress_path) == ["top/a"]
+
+    Base.setglobal!(NestedTests, :STATUS_INTERVAL_SECONDS, 0.0)
+    mkdir(joinpath(run_directory, "progress.lock"))
+    @test printed_status(1) == ""
+    rm(joinpath(run_directory, "progress.lock"))
+    printed = printed_status(1)
+    @test !occursin("Failed: top/a", printed)
+    @test occursin("0 passed, 1 failed", printed)
+    Base.setglobal!(NestedTests, :STATUS_INTERVAL_SECONDS, 10.0)
+
+    test_prefixes(String[])
+    return nothing
+end
+
+status_tests()
+
 # Starts several runners of one run in child processes, and returns whether each succeeded, and its output.
 function run_runners(script::String, count::Int)::Vector{Tuple{Bool, String}}
     script_path, script_io = mktemp()

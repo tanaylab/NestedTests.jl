@@ -585,6 +585,18 @@ RUN_TIMINGS::RunTimings = RunTimings()
 # How many bytes of each runner's timing file of this run were read so far.
 const TIMING_OFFSETS = Dict{String, Int}()
 
+# From the `pass` lines of all the runners of this run: the leaves that passed, and the nodes that failed. A node
+# that ended with `.success` never claimed a child, so it's a leaf.
+const RUN_PASSED_PATHS = Set{String}()
+const RUN_FAILED_PATHS = Set{String}()
+
+# The terminal this runner started with. During its passes, its stdout goes to its log.
+TERMINAL::IO = devnull
+
+# How often a runner prints the status line, and its width.
+STATUS_INTERVAL_SECONDS::Float64 = 10.0
+const STATUS_WIDTH = 79
+
 # Adds one timing line to the measurements. Lines of other kinds are skipped. Returns the path of a `before` line whose
 # position wasn't known yet, or `nothing`.
 function add_timing_line!(timings::RunTimings, line::AbstractString)::Union{String, Nothing}
@@ -690,6 +702,13 @@ function refresh_run_timings!()::Vector{String}
             for line in lines
                 if startswith(line, "exit\t")
                     push!(EXITED_RUNNERS, runner)
+                elseif startswith(line, "pass\t")
+                    columns = split(line, '\t')
+                    if columns[11] == "success"
+                        push!(RUN_PASSED_PATHS, columns[10])
+                    elseif columns[11] == "fail"
+                        push!(RUN_FAILED_PATHS, columns[10])
+                    end
                 end
                 new_path = add_timing_line!(RUN_TIMINGS, line)
                 if new_path !== nothing
@@ -727,6 +746,103 @@ function abort_run(reason::String)::Nothing
         write(abort_path, reason * "\n")
     end
     return nothing
+end
+
+# Prints a line on the terminal, over the status line.
+function print_terminal_line(text::String)::Nothing
+    println(TERMINAL, "\r", rpad(text, STATUS_WIDTH))
+    return nothing
+end
+
+# Whether a file was touched within the status interval.
+function is_recent(path::String)::Bool
+    return isfile(path) && time() - mtime(path) < STATUS_INTERVAL_SECONDS
+end
+
+# Prints the status line if it's due, and the failed paths no runner printed yet. Any runner may print it, between its
+# passes. The `progress` file's time says when it was last printed, and the file lists the failed paths printed so far.
+# Whoever creates `progress.lock` prints, after checking the time again, so two runners don't both print.
+function print_status_if_due()::Nothing
+    progress_path = joinpath(RUN_DIRECTORY, "progress")
+    if is_recent(progress_path)
+        return nothing
+    end
+
+    lock_path = joinpath(RUN_DIRECTORY, "progress.lock")
+    try
+        mkdir(lock_path)
+    catch exception
+        if exception isa Base.IOError && exception.code == Base.UV_EEXIST
+            return nothing
+        end
+        rethrow(exception)  # untested
+    end
+
+    try
+        if is_recent(progress_path)
+            return nothing  # untested
+        end
+        printed_paths = isfile(progress_path) ? Set(readlines(progress_path)) : Set{String}()
+        new_failed_paths = sort!([path for path in RUN_FAILED_PATHS if !(path in printed_paths)])
+        open(progress_path, "a") do io
+            for path in new_failed_paths
+                print_terminal_line("Failed: $(path)")
+                println(io, path)
+            end
+            return nothing
+        end
+        touch(progress_path)
+        print(TERMINAL, "\r", rpad(status_text(), STATUS_WIDTH))
+        flush(TERMINAL)
+    finally
+        rm(lock_path)
+    end
+    return nothing
+end
+
+# The status line: the leaves that passed, the nodes that failed, and the runners still running. With a prior, also
+# the leaves it estimates (those with a `self`), and the expected time left: the prior's time for the estimated leaves
+# that haven't ended, divided by the running runners.
+function status_text()::String
+    estimated_paths = [path for path in keys(PRIOR_TIMINGS.selfs) if matches_prefixes(String.(split(path, "/")))]
+    running = count(runner -> !(runner in EXITED_RUNNERS), readdir(joinpath(RUN_DIRECTORY, "runners")))
+    elapsed_seconds = time() - stat(joinpath(RUN_DIRECTORY, "prefixes")).ctime
+
+    parts = [
+        "$(length(RUN_PASSED_PATHS)) passed",
+        "$(length(RUN_FAILED_PATHS)) failed",
+        "$(running) running",
+    ]
+    if !isempty(estimated_paths)
+        push!(parts, "of ~$(length(estimated_paths)) estimated")
+    end
+    push!(parts, "$(duration_text(elapsed_seconds)) elapsed")
+    if !isempty(estimated_paths)
+        remaining_seconds = sum(
+            node_seconds(path) for
+            path in estimated_paths if !(path in RUN_PASSED_PATHS) && !(path in RUN_FAILED_PATHS);
+            init = 0.0,
+        )
+        push!(parts, "ETA $(duration_text(remaining_seconds / max(running, 1)))")
+    end
+    return join(parts, ", ")
+end
+
+# The time a node takes once: its `before`, and its `self` if it's a leaf, or its `after` if it's a parent.
+function node_seconds(path::String)::Float64
+    seconds = 0.0
+    for kind in (:befores, :selfs, :afters)
+        segment = segment_times(kind, path)
+        if segment !== nothing
+            seconds += mean_seconds(segment)
+        end
+    end
+    return seconds
+end
+
+# A duration in whole seconds under a minute, otherwise in whole minutes.
+function duration_text(seconds::Float64)::String
+    return seconds < 60 ? "$(round(Int, seconds))s" : "$(round(Int, seconds / 60))m"
 end
 
 # Updates the mirror of a node and of its unfinished claimed descendants, and collects the candidates. Lists only the
@@ -930,16 +1046,29 @@ function choose_candidate(candidates::Vector{Candidate})::Tuple{Candidate, Float
     return error("NestedTests: no candidate to choose from")  # untested
 end
 
-# Runs passes until the root is finished. Sleeps while no node has free work.
-function run_parallel_tests()::Nothing
+# Resets what a runner knows and counts, for a new run.
+function reset_runner_state!()::Nothing
     global MIRROR
     global RUN_TIMINGS
+    global TERMINAL
     MIRROR = MirrorNode()
+    RUN_TIMINGS = RunTimings()
+    empty!(TIMING_OFFSETS)
     empty!(CLAIMED_CASES)
     empty!(FAILED_PATHS)
     empty!(MEASURED_SEGMENTS)
     empty!(TIMING_LINES)
     empty!(EXITED_RUNNERS)
+    empty!(RUN_PASSED_PATHS)
+    empty!(RUN_FAILED_PATHS)
+    TERMINAL = stdout
+    return nothing
+end
+
+# Runs this runner's passes, with its test output going to its log, and prints its own line. The creator then also
+# ends the run.
+function run_parallel_tests()::Nothing
+    reset_runner_state!()
     start_time_ns = time_ns()
 
     write_timing_lines("start\t$(wall_clock())\t$(@sprintf("%.3f", time() - LOADED_TIME))")
@@ -951,8 +1080,6 @@ function run_parallel_tests()::Nothing
         end
     end
 
-    RUN_TIMINGS = RunTimings()
-    empty!(TIMING_OFFSETS)
     load_prior_timings!()
     learn_children!(collect(keys(PRIOR_TIMINGS.positions)))
 
@@ -985,7 +1112,7 @@ function run_parallel_tests()::Nothing
     end
 
     cases = sum(values(CLAIMED_CASES); init = 0)
-    println(
+    print_terminal_line(
         "NestedTests runner $(runner_name): $(cases) claimed test cases, $(length(FAILED_PATHS)) failed; " *
         "log: $(log_path)",
     )
@@ -1007,6 +1134,7 @@ function run_passes()::String
     abort_path = joinpath(RUN_DIRECTORY, "abort")
     while !isfile(abort_path)
         learn_children!(refresh_run_timings!())
+        print_status_if_due()
         candidates = Candidate[]
         refresh_mirror!(MIRROR, String[], candidates)
         if MIRROR.is_finished
@@ -1055,6 +1183,7 @@ function finish_run(start_time_ns::UInt64)::Nothing
     dead_runners = String[]
     while true
         refresh_run_timings!()
+        print_status_if_due()
         is_waiting = false
         for runner in readdir(runners_directory)
             runner_directory = joinpath(runners_directory, runner)
@@ -1097,6 +1226,7 @@ function finish_run(start_time_ns::UInt64)::Nothing
         end
     end
 
+    print(TERMINAL, "\r", " "^STATUS_WIDTH, "\r")
     failed_lines = String[]
     for (top_name, _) in REGISTERED_TESTS
         if matches_prefixes([top_name])
@@ -1124,6 +1254,7 @@ function finish_run(start_time_ns::UInt64)::Nothing
         push!(failed_lines, "The runners that didn't pass: $(join(failed_runners, " "))")
     end
     is_passed = isempty(failed_lines) && isempty(failed_runners)
+    rm(joinpath(RUN_DIRECTORY, "progress"); force = true)
     write(joinpath(RUN_DIRECTORY, "status"), is_passed ? "passed\n" : "failed\n")
     if !is_passed
         throw(Test.FallbackTestSetException(join(failed_lines, "\n")))
