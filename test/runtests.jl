@@ -930,6 +930,68 @@ end
 
 status_tests()
 
+function report_tests()::Nothing
+    run_directory = joinpath(mktempdir(), "run")
+    test_prefixes(["-r", run_directory])
+    write(
+        joinpath(run_directory, "runners", "1", "timings.tsv"),
+        join(
+            [
+                "start\t0.0\t1.0",
+                "before\tx\t1\t2.0\tcold",
+                "before\tx/a\t1\t1.0\tcold",
+                "self\tx/a\t5.0\tcold",
+                "pass\t0.0\t9.0\tclaim\t\tlikely\t3.0\t0\t2.5\tx/a\tsuccess",
+                "before\tx\t1\t1.0\thot",
+                "before\tx/a\t1\t0.5\thot",
+                "before\tx/b\t2\t0.5\tcold",
+                "self\tx/b\t3.0\tcold",
+                "pass\t9.0\t14.5\tclaim\tx\tunlikely\t2.0\t0\t2.0\tx/b\tsuccess",
+                "before\tx\t1\t1.0\thot",
+                "before\tx/a\t1\t0.5\thot",
+                "before\tx/b\t2\t0.5\thot",
+                "after\tx\t1.0\tcold",
+                "pass\t14.5\t17.5\tfruitless\tx\tunlikely\t2.0\t0\t\tx\tcomplete",
+                "sleep\t17.5\t18.5",
+                "exit\t19.0\tpassed",
+            ] .* "\n",
+        ),
+    )
+    write(
+        joinpath(mkpath(joinpath(run_directory, "runners", "2")), "timings.tsv"),
+        join(
+            [
+                "start\t0.0\t1.0",
+                "before\tx\t1\t2.0\tcold",
+                "before\tx/a\t1\t1.0\tcold",
+                "before\tx/b\t2\t0.5\tcold",
+                "after\tx\t1.0\tcold",
+                "pass\t14.0\t18.5\tfruitless\tx\tunlikely\t1.0\t0\t\tx\tcomplete",
+                "exit\t19.0\tpassed",
+            ] .* "\n",
+        ),
+    )
+
+    # Runner 2's end-proof pass of `x` ends after runner 1's, so it's waste. The hot means are 1.0 for `x` and 0.5 for
+    # `x/a` and `x/b`; `after` of `x` was never hot, so it has no warmup. The serial estimate counts the warmup of `x`
+    # (1.0) and `x/a` (0.5) once, though both runners paid it.
+    @test NestedTests.report_lines(5, 20.0) == [
+        "NestedTests report: 2 runners, 5 cases, 20.0s wall",
+        "  summed over the runners' wall clocks:",
+        "  work 16.0s: setup 8.0s (warmup 1.5s, hot 6.5s), tests 8.0s",
+        "  waste 7.0s: setup 4.5s (warmup 1.5s, hot 3.0s), overhead 1.5s, sleeps 1.0s",
+        "  tail: 1.0s, last x",
+        "  setup actual/predicted: median 0.92 over 2 passes",
+        "  speedup 0.8x over an estimated serial 16.0s (40% of the ideal 2x)",
+    ]
+    @test NestedTests.report_duration(125.0) == "2m05s"
+
+    test_prefixes(String[])
+    return nothing
+end
+
+report_tests()
+
 # Starts several runners of one run in child processes, and returns whether each succeeded, and its output.
 function run_runners(script::String, count::Int)::Vector{Tuple{Bool, String}}
     script_path, script_io = mktemp()
@@ -994,6 +1056,7 @@ nested_test("runners") do
     @test readdir(joinpath(run_directory, "runners")) == ["1", "2", "3"]
     @test count(result -> occursin("NestedTests run: all 39 test cases passed", result[2]), results) == 1
     @test count(result -> occursin("x/... : all 13 test cases passed", result[2]), results) == 1
+    @test count(result -> occursin("NestedTests report: 3 runners, 39 cases, ", result[2]), results) == 1
     @test read(joinpath(run_directory, "status"), String) == "passed\n"
 
     @test !ispath(joinpath(run_directory, "claims"))
@@ -1006,6 +1069,8 @@ nested_test("runners") do
             end
         end
     end
+    # A runner that lost the race for the last top test ends the root in a fruitless pass.
+    delete!(ended_paths, "")
     @test ended_paths == Set(
         vcat(
             ["$(top)" for top in ("x", "y", "z")],

@@ -1247,6 +1247,10 @@ function finish_run(start_time_ns::UInt64)::Nothing
         print(isfile(log_path) ? read(log_path, String) : "(none)\n")
     end
 
+    for line in report_lines(sum(values(cases_per_top); init = 0), time())
+        println(line)
+    end
+
     if isfile(abort_path)
         push!(failed_lines, "The run was aborted: $(readchomp(abort_path))")
     end
@@ -1269,6 +1273,174 @@ function finish_run(start_time_ns::UInt64)::Nothing
         color = :green,
     )
     return nothing
+end
+
+# A pass, as read back from a timing file, with the setup and test segments its runner wrote just before its line.
+struct ReportPass
+    start_time::Float64
+    end_time::Float64
+    is_claim::Bool
+    predicted_seconds::Float64
+    reach_seconds::Float64
+    ended_path::String
+    end_marker::String
+    segments::Vector{Tuple{String, String, Float64, Bool}}
+end
+
+# A duration for the report: tenths of a second under a minute, otherwise minutes and seconds.
+function report_duration(seconds::Float64)::String
+    if seconds < 60
+        return @sprintf("%.1fs", seconds)
+    end
+    minutes = floor(Int, seconds / 60)
+    return "$(minutes)m$(lpad(round(Int, seconds - 60 * minutes), 2, '0'))s"
+end
+
+# The lines of the final report, from all the runners' timing files. All the times but the wall time are summed over
+# the runners' wall clocks. Work is what a serial run would also spend: the setup (`before` and `after` segments) and
+# the tests (`self` segments) of the passes that claimed a node, and of each parent's first end-proof pass. Waste is
+# what parallel adds: the setup of the other passes (a second end-proof pass of a parent, or a pass that ended
+# nothing), the overhead (pass time no segment covers), and the sleeps. Warmup is the part of a cold setup segment
+# above that segment's hot mean. Only setup has it, since a leaf runs once. The estimated serial time is the work, with
+# each setup segment's warmup counted once rather than once per runner that ran it. The wall time starts at the first
+# runner's `start` line, after loading the tests, as the serial estimate does.
+function report_lines(cases::Int, end_time::Float64)::Vector{String}
+    runners_directory = joinpath(RUN_DIRECTORY, "runners")
+    passes = ReportPass[]
+    last_pass_end_times = Float64[]
+    start_times = Float64[]
+    sleep_seconds = 0.0
+    for runner in readdir(runners_directory)
+        timings_path = joinpath(runners_directory, runner, "timings.tsv")
+        if !isfile(timings_path)
+            continue  # untested
+        end
+        segments = Tuple{String, String, Float64, Bool}[]
+        last_pass_end_time = nothing
+        for line in read_timing_lines(timings_path, 0)[1]
+            columns = split(line, '\t')
+            kind = columns[1]
+            if kind == "before"
+                push!(segments, ("before", String(columns[2]), parse(Float64, columns[4]), columns[5] == "cold"))
+            elseif kind in ("after", "self")
+                push!(segments, (String(kind), String(columns[2]), parse(Float64, columns[3]), columns[4] == "cold"))
+            elseif kind == "sleep"
+                sleep_seconds += parse(Float64, columns[3]) - parse(Float64, columns[2])
+            elseif kind == "start"
+                push!(start_times, parse(Float64, columns[2]))
+            elseif kind == "pass"
+                pass = ReportPass(
+                    parse(Float64, columns[2]),
+                    parse(Float64, columns[3]),
+                    columns[4] == "claim",
+                    parse(Float64, columns[7]),
+                    columns[9] == "" ? 0.0 : parse(Float64, columns[9]),
+                    String(columns[10]),
+                    String(columns[11]),
+                    segments,
+                )
+                push!(passes, pass)
+                segments = Tuple{String, String, Float64, Bool}[]
+                last_pass_end_time = pass.end_time
+            end
+        end
+        if last_pass_end_time !== nothing
+            push!(last_pass_end_times, last_pass_end_time)
+        end
+    end
+    runners = length(readdir(runners_directory))
+
+    # The hot mean of each setup segment, over all the runners.
+    hot_sums = Dict{Tuple{String, String}, Tuple{Float64, Int}}()
+    for pass in passes
+        for (kind, path, seconds, is_cold) in pass.segments
+            if kind != "self" && !is_cold
+                hot_seconds, hot_count = get(hot_sums, (kind, path), (0.0, 0))
+                hot_sums[(kind, path)] = (hot_seconds + seconds, hot_count + 1)
+            end
+        end
+    end
+    warmup_seconds(kind::String, path::String, seconds::Float64, is_cold::Bool)::Float64 =
+        if kind == "self" || !is_cold || !haskey(hot_sums, (kind, path))
+            0.0
+        else
+            hot_seconds, hot_count = hot_sums[(kind, path)]
+            max(seconds - hot_seconds / hot_count, 0.0)
+        end
+
+    # A parent's first end-proof pass is work. A second one, or a pass that ended nothing, is waste.
+    is_waste = falses(length(passes))
+    proven_paths = Set{String}()
+    for index in sortperm([pass.end_time for pass in passes])
+        pass = passes[index]
+        if pass.end_marker == ""
+            is_waste[index] = true
+        elseif !pass.is_claim
+            is_waste[index] = pass.ended_path in proven_paths
+            push!(proven_paths, pass.ended_path)
+        end
+    end
+
+    work_warmup = work_hot = tests = waste_warmup = waste_hot = overhead = 0.0
+    warmups_per_segment = Dict{Tuple{String, String}, Vector{Float64}}()
+    for (pass, is_waste_pass) in zip(passes, is_waste)
+        covered_seconds = 0.0
+        for (kind, path, seconds, is_cold) in pass.segments
+            covered_seconds += seconds
+            if kind == "self"
+                tests += seconds
+                continue
+            end
+            warmup = warmup_seconds(kind, path, seconds, is_cold)
+            if is_cold && haskey(hot_sums, (kind, path))
+                push!(get!(Vector{Float64}, warmups_per_segment, (kind, path)), warmup)
+            end
+            if is_waste_pass
+                waste_warmup += warmup
+                waste_hot += seconds - warmup
+            else
+                work_warmup += warmup
+                work_hot += seconds - warmup
+            end
+        end
+        overhead += max(pass.end_time - pass.start_time - covered_seconds, 0.0)
+    end
+
+    work = work_warmup + work_hot + tests
+    waste = waste_warmup + waste_hot + overhead + sleep_seconds
+    once_warmup = sum((sum(warmups) / length(warmups) for warmups in values(warmups_per_segment)); init = 0.0)
+    serial_seconds = work_hot + tests + once_warmup
+
+    sort!(last_pass_end_times)
+    tail_seconds = length(last_pass_end_times) < 2 ? 0.0 : last_pass_end_times[end] - last_pass_end_times[end - 1]
+    last_path = isempty(passes) ? "" : passes[argmax([pass.end_time for pass in passes])].ended_path
+
+    ratios = sort!([
+        pass.reach_seconds / pass.predicted_seconds for pass in passes if pass.is_claim && pass.predicted_seconds > 0
+    ])
+    ratio_text = if isempty(ratios)
+        "no predictions"
+    else
+        middle = (length(ratios) + 1) / 2
+        median = (ratios[floor(Int, middle)] + ratios[ceil(Int, middle)]) / 2
+        "median $(@sprintf("%.2f", median)) over $(length(ratios)) passes"
+    end
+
+    wall_seconds = end_time - minimum(start_times; init = end_time)
+    speedup = wall_seconds > 0 ? serial_seconds / wall_seconds : 0.0
+    return [
+        "NestedTests report: $(runners) runners, $(cases) cases, $(report_duration(wall_seconds)) wall",
+        "  summed over the runners' wall clocks:",
+        "  work $(report_duration(work)): setup $(report_duration(work_warmup + work_hot)) " *
+        "(warmup $(report_duration(work_warmup)), hot $(report_duration(work_hot))), tests $(report_duration(tests))",
+        "  waste $(report_duration(waste)): setup $(report_duration(waste_warmup + waste_hot)) " *
+        "(warmup $(report_duration(waste_warmup)), hot $(report_duration(waste_hot))), " *
+        "overhead $(report_duration(overhead)), sleeps $(report_duration(sleep_seconds))",
+        "  tail: $(report_duration(tail_seconds)), last $(last_path)",
+        "  setup actual/predicted: $(ratio_text)",
+        "  speedup $(@sprintf("%.1f", speedup))x over an estimated serial $(report_duration(serial_seconds)) " *
+        "($(round(Int, 100 * speedup / runners))% of the ideal $(runners)x)",
+    ]
 end
 
 # Deletes the older runs beside this one that this run's prefixes cover. A run is older by the `ctime` of its `prefixes`.
