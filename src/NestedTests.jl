@@ -408,6 +408,143 @@ function mirror_node(names::Vector{String})::MirrorNode
     return node
 end
 
+# The measurements of one segment: the sum and the count of its cold measurements, and of its hot ones.
+mutable struct SegmentTimes
+    cold_seconds::Float64
+    cold_count::Int
+    hot_seconds::Float64
+    hot_count::Int
+end
+
+SegmentTimes() = SegmentTimes(0.0, 0, 0.0, 0)
+
+# The measurements of a set of runners, by the path of each segment, and the position of each child among its siblings.
+struct RunTimings
+    befores::Dict{String, SegmentTimes}
+    afters::Dict{String, SegmentTimes}
+    selfs::Dict{String, SegmentTimes}
+    positions::Dict{String, Int}
+end
+
+RunTimings() = RunTimings(
+    Dict{String, SegmentTimes}(),
+    Dict{String, SegmentTimes}(),
+    Dict{String, SegmentTimes}(),
+    Dict{String, Int}(),
+)
+
+# The measurements of the older runs. For each path, the newest run that measured it.
+PRIOR_TIMINGS::RunTimings = RunTimings()
+
+# The measurements of all the runners of this run, read so far. They replace the prior for their paths.
+RUN_TIMINGS::RunTimings = RunTimings()
+
+# How many bytes of each runner's timing file of this run were read so far.
+const TIMING_OFFSETS = Dict{String, Int}()
+
+# Adds one timing line to the measurements. Lines of other kinds are skipped.
+function add_timing_line!(timings::RunTimings, line::AbstractString)::Nothing
+    columns = split(line, '\t')
+    kind = columns[1]
+    if kind == "before" && length(columns) == 5
+        path, seconds, temperature = columns[2], columns[4], columns[5]
+        timings.positions[path] = parse(Int, columns[3])
+        segments = timings.befores
+    elseif kind in ("after", "self") && length(columns) == 4
+        path, seconds, temperature = columns[2], columns[3], columns[4]
+        segments = kind == "after" ? timings.afters : timings.selfs
+    elseif kind in ("before", "after", "self")
+        error("NestedTests: malformed timing line: $(repr(line))")
+    else
+        return nothing
+    end
+
+    segment = get!(SegmentTimes, segments, path)
+    if temperature == "cold"
+        segment.cold_seconds += parse(Float64, seconds)
+        segment.cold_count += 1
+    elseif temperature == "hot"
+        segment.hot_seconds += parse(Float64, seconds)
+        segment.hot_count += 1
+    else
+        error("NestedTests: malformed timing line: $(repr(line))")
+    end
+    return nothing
+end
+
+# Reads the complete lines of a timing file after an offset. Returns them, and the offset after the last of them. A
+# last line with no newline is still being written, so it is left for a later read.
+function read_timing_lines(path::String, offset::Int)::Tuple{Vector{String}, Int}
+    text = open(path) do io
+        seek(io, offset)
+        return read(io, String)
+    end
+    last_newline = findlast('\n', text)
+    if last_newline === nothing
+        return (String[], offset)
+    end
+    return (String.(split(text[1:(last_newline - 1)], '\n')), offset + last_newline)
+end
+
+# Reads the timing files of the older runs in the run directory's parent: the directories with a `prefixes` file,
+# newest first by its `ctime`. For each path, the newest run that measured it wins.
+function load_prior_timings!()::Nothing
+    global PRIOR_TIMINGS
+    PRIOR_TIMINGS = RunTimings()
+
+    parent_directory = dirname(RUN_DIRECTORY)
+    older_runs = Tuple{Float64, String}[]
+    for name in readdir(parent_directory)
+        run_directory = joinpath(parent_directory, name)
+        prefixes_path = joinpath(run_directory, "prefixes")
+        if run_directory != RUN_DIRECTORY && isfile(prefixes_path)
+            push!(older_runs, (stat(prefixes_path).ctime, run_directory))
+        end
+    end
+    sort!(older_runs; rev = true)
+
+    for (_, run_directory) in older_runs
+        run_timings = RunTimings()
+        runners_directory = joinpath(run_directory, "runners")
+        for runner in (isdir(runners_directory) ? readdir(runners_directory) : String[])
+            timings_path = joinpath(runners_directory, runner, "timings.tsv")
+            if isfile(timings_path)
+                for line in read_timing_lines(timings_path, 0)[1]
+                    add_timing_line!(run_timings, line)
+                end
+            end
+        end
+        add_older_values!(PRIOR_TIMINGS.befores, run_timings.befores)
+        add_older_values!(PRIOR_TIMINGS.afters, run_timings.afters)
+        add_older_values!(PRIOR_TIMINGS.selfs, run_timings.selfs)
+        add_older_values!(PRIOR_TIMINGS.positions, run_timings.positions)
+    end
+    return nothing
+end
+
+# Adds the values of an older run, for the paths no newer run measured.
+function add_older_values!(prior::Dict{String, T}, older::Dict{String, T})::Nothing where {T}
+    for (path, value) in older
+        get!(prior, path, value)
+    end
+    return nothing
+end
+
+# Reads the new lines of the timing files of all the runners of this run, this one included.
+function refresh_run_timings!()::Nothing
+    runners_directory = joinpath(RUN_DIRECTORY, "runners")
+    for runner in readdir(runners_directory)
+        timings_path = joinpath(runners_directory, runner, "timings.tsv")
+        if isfile(timings_path)
+            lines, TIMING_OFFSETS[timings_path] = read_timing_lines(timings_path, get(TIMING_OFFSETS, timings_path, 0))
+            for line in lines
+                add_timing_line!(RUN_TIMINGS, line)
+            end
+        end
+    end
+    return nothing
+end
+
 # Updates the mirror of a node and of its unfinished descendants. Lists only the nodes that haven't ended. Returns the
 # first candidate in pre-order, with the children in name order, or `nothing`. A candidate is the root or a partial
 # node, which hasn't ended.
@@ -440,6 +577,7 @@ end
 function run_parallel_tests()::Nothing
     global MIRROR
     global RUNNER_DIRECTORY
+    global RUN_TIMINGS
     MIRROR = MirrorNode()
     empty!(CLAIMED_CASES)
     empty!(FAILED_PATHS)
@@ -449,9 +587,13 @@ function run_parallel_tests()::Nothing
 
     RUNNER_DIRECTORY = claim_runner_directory()
     write_timing_lines("start\t$(wall_clock())\t$(@sprintf("%.3f", time() - LOADED_TIME))")
+    RUN_TIMINGS = RunTimings()
+    empty!(TIMING_OFFSETS)
+    load_prior_timings!()
     status = "error"
     try
         while true
+            refresh_run_timings!()
             path = refresh_mirror!(MIRROR, String[])
             if MIRROR.is_finished
                 break

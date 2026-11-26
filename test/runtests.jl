@@ -518,6 +518,81 @@ end
 
 timing_tests()
 
+# The measurements of a segment, as a tuple to compare.
+function segment_times(
+    segments::Dict{String, NestedTests.SegmentTimes},
+    path::String,
+)::Tuple{Float64, Int, Float64, Int}
+    segment = segments[path]
+    return (segment.cold_seconds, segment.cold_count, segment.hot_seconds, segment.hot_count)
+end
+
+# Writes an older run, with the timing lines of each of its runners.
+function write_older_run(run_directory::String, runners_lines::Vector{Vector{String}})::Nothing
+    write(joinpath(mkpath(run_directory), "prefixes"), "")
+    for (number, lines) in enumerate(runners_lines)
+        write(joinpath(mkpath(joinpath(run_directory, "runners", string(number))), "timings.tsv"), join(lines .* "\n"))
+    end
+    return nothing
+end
+
+function reading_tests()::Nothing
+    parent_directory = mktempdir()
+    write_older_run(
+        joinpath(parent_directory, "old"),
+        [["before\ttop/a\t1\t1.0\tcold", "self\ttop/a\t5.0\tcold", "before\ttop/z\t4\t2.0\tcold"]],
+    )
+    sleep(0.1)
+    write_older_run(
+        joinpath(parent_directory, "new"),
+        [
+            ["start\t1.0\t2.0", "before\ttop/a\t1\t3.0\tcold", "before\ttop/a\t1\t1.0\thot"],
+            ["before\ttop/a\t1\t2.0\tcold", "after\ttop\t0.5\tcold", "exit\t3.0\tpassed"],
+        ],
+    )
+    mkdir(joinpath(parent_directory, "not_a_run"))
+    write(joinpath(parent_directory, ".gitignore"), "*\n")
+
+    run_directory = joinpath(parent_directory, "current")
+    test_prefixes(["-r", run_directory])
+    NestedTests.load_prior_timings!()
+    prior = NestedTests.PRIOR_TIMINGS
+    @test segment_times(prior.befores, "top/a") == (5.0, 2, 1.0, 1)
+    @test segment_times(prior.befores, "top/z") == (2.0, 1, 0.0, 0)
+    @test segment_times(prior.selfs, "top/a") == (5.0, 1, 0.0, 0)
+    @test segment_times(prior.afters, "top") == (0.5, 1, 0.0, 0)
+    @test prior.positions == Dict("top/a" => 1, "top/z" => 4)
+
+    current = NestedTests.RUN_TIMINGS
+    for segments in (current.befores, current.afters, current.selfs)
+        empty!(segments)
+    end
+    empty!(current.positions)
+    empty!(NestedTests.TIMING_OFFSETS)
+
+    timings_path = joinpath(mkpath(joinpath(run_directory, "runners", "2")), "timings.tsv")
+    write(timings_path, "before\ttop/b\t2\t1.5\tcold\nself\ttop/b\t0.2")
+    NestedTests.refresh_run_timings!()
+    @test segment_times(current.befores, "top/b") == (1.5, 1, 0.0, 0)
+    @test isempty(current.selfs)
+
+    open(timings_path, "a") do io
+        return print(io, "\tcold\n")
+    end
+    NestedTests.refresh_run_timings!()
+    @test segment_times(current.befores, "top/b") == (1.5, 1, 0.0, 0)
+    @test segment_times(current.selfs, "top/b") == (0.2, 1, 0.0, 0)
+    @test current.positions == Dict("top/b" => 2)
+
+    @test_throws "NestedTests: malformed timing line" NestedTests.add_timing_line!(current, "before\tx\t1\t2.0")
+    @test_throws "NestedTests: malformed timing line" NestedTests.add_timing_line!(current, "self\tx\t1.0\twarm")
+
+    test_prefixes(String[])
+    return nothing
+end
+
+reading_tests()
+
 # Starts several runners of one run in child processes, and returns whether each succeeded, and its output.
 function run_runners(script::String, count::Int)::Vector{Tuple{Bool, String}}
     script_path, script_io = mktemp()
