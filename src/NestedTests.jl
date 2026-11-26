@@ -4,6 +4,7 @@ Run tests in nested environments.
 module NestedTests
 
 export nested_test
+export run_nested_tests
 export test_name
 export test_prefixes
 export abort_on_first_failure
@@ -82,18 +83,74 @@ function matches_prefixes(test_names::Vector{String})::Bool
     return false
 end
 
+# The registered top-level tests, in order, that `run_nested_tests` hasn't run yet.
+const REGISTERED_TESTS = Pair{String, Function}[]
+
 """
     nested_test(name::String) do ... end
 
 Run tests in a nested environment. The test can use any of the variables defined in its parent test(s). Any changes made
 to these variables will be isolated from other sibling nested tests in this level, but will be visible to descendant
 nested tests.
+
+A top-level `nested_test` doesn't run its test. It registers it, and [`run_nested_tests`](@ref) runs it later.
 """
 function nested_test(code::Function, name::AbstractString)::Nothing
     if DEPTH == 0
-        top_nested_test(code, name)
+        push!(REGISTERED_TESTS, String(name) => code)
     else
         deep_nested_test(code, name)
+    end
+    return nothing
+end
+
+"""
+    run_nested_tests()::Nothing
+
+Run all the registered top-level [`nested_test`](@ref)s, in the order they were registered. Call it once, at the end of
+`test/runtests.jl`. A process that exits normally while some top-level tests never ran fails, with an error that says
+so.
+
+A failed top-level test doesn't stop the ones after it, unless [`abort_on_first_failure`](@ref) is set. The error at the
+end lists every failed top-level test.
+"""
+function run_nested_tests()::Nothing
+    failures = String[]
+    try
+        for (name, code) in REGISTERED_TESTS
+            try
+                top_nested_test(code, name)
+            catch exception
+                if !(exception isa Test.FallbackTestSetException) || ABORT_ON_FIRST_FAILURE
+                    rethrow(exception)
+                end
+                push!(failures, exception.msg)
+            end
+        end
+    finally
+        empty!(REGISTERED_TESTS)
+    end
+    if !isempty(failures)
+        throw(Test.FallbackTestSetException(join(failures, "\n")))
+    end
+    return nothing
+end
+
+function __init__()::Nothing
+    atexit(fail_unran_tests)
+    return nothing
+end
+
+# Fails a process that exits normally while some registered top-level tests never ran. This catches a missing call to
+# `run_nested_tests`.
+function fail_unran_tests(exit_code::Integer)::Nothing
+    if exit_code == 0 && !isempty(REGISTERED_TESTS)
+        println(
+            stderr,
+            "NestedTests: $(length(REGISTERED_TESTS)) top-level nested_test calls were registered, but never ran. " *
+            "Add a call to run_nested_tests() at the end of test/runtests.jl.",
+        )
+        exit(1)
     end
     return nothing
 end

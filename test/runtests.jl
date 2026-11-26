@@ -51,9 +51,12 @@ function all_tests()::Nothing
     return nothing
 end
 
+all_tests()
+@test isempty(lines)
+
 @test_throws "top/... : 1 failed out of 5 test cases" begin
     println("Ignore the test failure:")
-    all_tests()
+    run_nested_tests()
 end
 
 @test lines == [
@@ -89,6 +92,7 @@ empty!(lines)
     println("Ignore the test failure:")
     abort_on_first_failure(true)
     all_tests()
+    run_nested_tests()
 end
 abort_on_first_failure(false)
 
@@ -98,11 +102,13 @@ empty!(lines)
 
 test_prefixes(["other"])
 all_tests()
+run_nested_tests()
 @test isempty(lines)
 
 test_prefixes(["top/mid_2"])
 println("\nExpect no test failures:")
 all_tests()
+run_nested_tests()
 
 @test lines == [
     "---",
@@ -136,12 +142,52 @@ test_prefixes(["top/mid_1"])
 @test_throws "top/... : 1 failed out of 2 test cases" begin
     println("Ignore the test failure:")
     all_tests()
+    run_nested_tests()
 end
 
 test_prefixes(String[])
 
 @test abort_on_first_failure(true) == false
 @test abort_on_first_failure(false) == true
+
+function failing_and_passing_tests()::Nothing
+    nested_test("failing_1") do
+        @test true == false
+    end
+
+    nested_test("passing") do
+        push!(lines, test_name())
+        return nothing
+    end
+
+    nested_test("failing_2") do
+        @test true == false
+    end
+
+    return nothing
+end
+
+empty!(lines)
+
+failing_and_passing_tests()
+@test_throws Test.FallbackTestSetException(
+    "failing_1/... : 1 failed out of 1 test cases\nfailing_2/... : 1 failed out of 1 test cases",
+) begin
+    println("Ignore the test failures:")
+    run_nested_tests()
+end
+@test lines == ["passing"]
+
+empty!(lines)
+
+failing_and_passing_tests()
+@test_throws Test.FallbackTestSetException("failing_1/... : 1 failed out of 1 test cases") begin
+    println("Ignore the test failure:")
+    abort_on_first_failure(true)
+    run_nested_tests()
+end
+abort_on_first_failure(false)
+@test isempty(lines)
 
 seen_names::Vector{String} = String[]
 
@@ -157,4 +203,40 @@ nested_test("parent") do
     return nothing
 end
 
+run_nested_tests()
 @test seen_names == ["parent", "parent", "parent"]
+
+# Runs a script in a fresh Julia process, and returns whether it succeeded, and its output.
+function run_script(script::String)::Tuple{Bool, String}
+    output = IOBuffer()
+    command = `$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) -e $(script)`
+    process = run(pipeline(ignorestatus(command); stdout = output, stderr = output))
+    return (success(process), String(take!(output)))
+end
+
+nested_test("exit") do
+    nested_test("unran") do
+        is_success, output = run_script("using NestedTests; nested_test(() -> nothing, \"top\")")
+        @test !is_success
+        @test occursin(
+            "NestedTests: 1 top-level nested_test calls were registered, but never ran. " *
+            "Add a call to run_nested_tests() at the end of test/runtests.jl.",
+            output,
+        )
+    end
+
+    nested_test("ran") do
+        is_success, output = run_script("using NestedTests; nested_test(() -> nothing, \"top\"); run_nested_tests()")
+        @test is_success
+        @test !occursin("never ran", output)
+    end
+
+    nested_test("failed") do
+        is_success, output = run_script("using NestedTests; nested_test(() -> nothing, \"top\"); error(\"script error\")")
+        @test !is_success
+        @test occursin("ERROR: script error", output)
+        @test !occursin("never ran", output)
+    end
+end
+
+run_nested_tests()
