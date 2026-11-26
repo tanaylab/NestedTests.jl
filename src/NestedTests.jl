@@ -298,15 +298,25 @@ function node_state(names::Vector{String})::NodeState
     return NodeState(children, end_marker)
 end
 
-# What a runner knows of a node of the claims tree. A node that ended keeps its children, and a finished node (it ended,
-# and so did all its descendants) never changes, so neither is listed again.
+# What a runner knows of a node. Its known children come from the claims tree, from the timings, and for the root,
+# from the registered tests. A node is claimed once it exists in the claims tree. A node is complete when all its
+# children are known: the root from the start, any other node once it ended. A node that ended keeps its children, and
+# a finished node (it ended, and so did all its claimed descendants) never changes, so neither is listed again.
 mutable struct MirrorNode
     children::Dict{String, MirrorNode}
+    is_claimed::Bool
+    is_complete::Bool
     is_ended::Bool
     is_finished::Bool
 end
 
-MirrorNode() = MirrorNode(Dict{String, MirrorNode}(), false, false)
+MirrorNode() = MirrorNode(Dict{String, MirrorNode}(), false, false, false, false)
+
+# A node that may have free work, and whether it likely does.
+struct Candidate
+    names::Vector{String}
+    is_likely::Bool
+end
 
 # This runner's mirror of the claims tree, from the root.
 MIRROR::MirrorNode = MirrorNode()
@@ -442,12 +452,17 @@ RUN_TIMINGS::RunTimings = RunTimings()
 # How many bytes of each runner's timing file of this run were read so far.
 const TIMING_OFFSETS = Dict{String, Int}()
 
-# Adds one timing line to the measurements. Lines of other kinds are skipped.
-function add_timing_line!(timings::RunTimings, line::AbstractString)::Nothing
+# Adds one timing line to the measurements. Lines of other kinds are skipped. Returns the path of a `before` line whose
+# position wasn't known yet, or `nothing`.
+function add_timing_line!(timings::RunTimings, line::AbstractString)::Union{String, Nothing}
     columns = split(line, '\t')
     kind = columns[1]
+    new_path = nothing
     if kind == "before" && length(columns) == 5
         path, seconds, temperature = columns[2], columns[4], columns[5]
+        if !haskey(timings.positions, path)
+            new_path = String(path)
+        end
         timings.positions[path] = parse(Int, columns[3])
         segments = timings.befores
     elseif kind in ("after", "self") && length(columns) == 4
@@ -469,7 +484,7 @@ function add_timing_line!(timings::RunTimings, line::AbstractString)::Nothing
     else
         error("NestedTests: malformed timing line: $(repr(line))")
     end
-    return nothing
+    return new_path
 end
 
 # Reads the complete lines of a timing file after an offset. Returns them, and the offset after the last of them. A
@@ -530,47 +545,219 @@ function add_older_values!(prior::Dict{String, T}, older::Dict{String, T})::Noth
     return nothing
 end
 
-# Reads the new lines of the timing files of all the runners of this run, this one included.
-function refresh_run_timings!()::Nothing
+# Reads the new lines of the timing files of all the runners of this run, this one included. Returns the paths whose
+# position wasn't known before.
+function refresh_run_timings!()::Vector{String}
+    new_paths = String[]
     runners_directory = joinpath(RUN_DIRECTORY, "runners")
     for runner in readdir(runners_directory)
         timings_path = joinpath(runners_directory, runner, "timings.tsv")
         if isfile(timings_path)
             lines, TIMING_OFFSETS[timings_path] = read_timing_lines(timings_path, get(TIMING_OFFSETS, timings_path, 0))
             for line in lines
-                add_timing_line!(RUN_TIMINGS, line)
+                new_path = add_timing_line!(RUN_TIMINGS, line)
+                if new_path !== nothing
+                    push!(new_paths, new_path)
+                end
             end
+        end
+    end
+    return new_paths
+end
+
+# Updates the mirror of a node and of its unfinished claimed descendants, and collects the candidates. Lists only the
+# claimed nodes that haven't ended. A candidate is a claimed node that hasn't ended, and either is complete with an
+# unclaimed child (it surely has free work), or is partial: it has a claimed child. A partial node likely has free work
+# when the timings name an unclaimed child of it. A complete node with no unclaimed child has ended.
+function refresh_mirror!(node::MirrorNode, names::Vector{String}, candidates::Vector{Candidate})::Nothing
+    if !node.is_ended
+        state = node_state(names)
+        for child_name in state.children
+            get!(MirrorNode, node.children, child_name).is_claimed = true
+        end
+        if state.end_marker != ""
+            node.is_ended = true
+            node.is_complete = true
+        end
+    end
+
+    if !node.is_ended
+        has_unclaimed_child = any(
+            !child.is_claimed && matches_prefixes(vcat(names, [child_name])) for (child_name, child) in node.children
+        )
+        if node.is_complete
+            if has_unclaimed_child
+                push!(candidates, Candidate(names, true))
+            else
+                node.is_ended = true
+            end
+        elseif any(child.is_claimed for child in values(node.children))
+            push!(candidates, Candidate(names, has_unclaimed_child))
+        end
+    end
+
+    is_finished = node.is_ended
+    for child_name in sort!(collect(keys(node.children)))
+        child = node.children[child_name]
+        if child.is_claimed && !child.is_finished
+            refresh_mirror!(child, vcat(names, [child_name]), candidates)
+            is_finished = is_finished && child.is_finished
+        end
+    end
+    node.is_finished = is_finished
+    return nothing
+end
+
+# Adds the children that timings name to the mirror, unclaimed. A complete node gets no new children, so a test the prior
+# knows, but the run doesn't register, is never expected.
+function learn_children!(paths::AbstractVector{String})::Nothing
+    for path in paths
+        node = MIRROR
+        for name in split(path, "/")
+            child = get(node.children, name, nothing)
+            if child === nothing
+                if node.is_complete
+                    break
+                end
+                child = node.children[name] = MirrorNode()
+            end
+            node = child
         end
     end
     return nothing
 end
 
-# Updates the mirror of a node and of its unfinished descendants. Lists only the nodes that haven't ended. Returns the
-# first candidate in pre-order, with the children in name order, or `nothing`. A candidate is the root or a partial
-# node, which hasn't ended.
-function refresh_mirror!(node::MirrorNode, names::Vector{String})::Union{Vector{String}, Nothing}
-    if !node.is_ended
-        state = node_state(names)
-        for child_name in state.children
-            get!(MirrorNode, node.children, child_name)
+# The position of a node among its siblings: for a top-level test, its registration order, otherwise from the timings,
+# this run's first. Returns `nothing` if it's unknown.
+function child_position(names::Vector{String})::Union{Int, Nothing}
+    if length(names) == 1
+        return findfirst(registered -> registered.first == names[1], REGISTERED_TESTS)
+    end
+    path = join(names, "/")
+    return get(RUN_TIMINGS.positions, path, get(PRIOR_TIMINGS.positions, path, nothing))
+end
+
+# The measurements of a segment, this run's first, then the prior's.
+function segment_times(kind::Symbol, path::String)::Union{SegmentTimes, Nothing}
+    run_segments = getfield(RUN_TIMINGS, kind)::Dict{String, SegmentTimes}
+    prior_segments = getfield(PRIOR_TIMINGS, kind)::Dict{String, SegmentTimes}
+    return get(run_segments, path, get(prior_segments, path, nothing))
+end
+
+# The mean of all the measurements of a segment, cold and hot.
+function mean_seconds(segment::SegmentTimes)::Float64
+    return (segment.cold_seconds + segment.hot_seconds) / (segment.cold_count + segment.hot_count)
+end
+
+# The average gap: the mean `before` of the children from the second onward. Of a node's own children if it has any,
+# this run's first, then the prior's. Otherwise of every node in this run and the prior. Otherwise 0.
+function guessed_before_seconds(parent_names::Vector{String})::Float64
+    for timings in (RUN_TIMINGS, PRIOR_TIMINGS)
+        gaps = Float64[]
+        for child_name in keys(mirror_node(parent_names).children)
+            path = join(vcat(parent_names, [child_name]), "/")
+            segment = get(timings.befores, path, nothing)
+            if segment !== nothing && get(timings.positions, path, 1) >= 2
+                push!(gaps, mean_seconds(segment))
+            end
         end
-        node.is_ended = state.end_marker != ""
+        if !isempty(gaps)
+            return sum(gaps) / length(gaps)
+        end
+    end
+    gaps = Float64[]
+    for timings in (RUN_TIMINGS, PRIOR_TIMINGS)
+        for (path, segment) in timings.befores
+            if get(timings.positions, path, 1) >= 2
+                push!(gaps, mean_seconds(segment))
+            end
+        end
+    end
+    return isempty(gaps) ? 0.0 : sum(gaps) / length(gaps)
+end
+
+# The expected `before` of a child: the hot mean if this runner measured it, the cold mean otherwise, or a guess.
+function before_seconds(names::Vector{String})::Float64
+    path = join(names, "/")
+    segment = segment_times(:befores, path)
+    if segment === nothing
+        return guessed_before_seconds(names[1:(end - 1)])
+    end
+    if segment.cold_count == 0 || ("before\t$(path)" in MEASURED_SEGMENTS && segment.hot_count > 0)
+        return segment.hot_seconds / segment.hot_count
+    end
+    return segment.cold_seconds / segment.cold_count
+end
+
+# The cost of reaching a child from its parent: the `before` of every sibling up to and including it. If its position
+# is unknown, only its own `before`.
+function reach_seconds(names::Vector{String})::Float64
+    position = child_position(names)
+    if position === nothing
+        return before_seconds(names)
+    end
+    parent_names = names[1:(end - 1)]
+    seconds = 0.0
+    for sibling_name in keys(mirror_node(parent_names).children)
+        sibling_names = vcat(parent_names, [sibling_name])
+        sibling_position = child_position(sibling_names)
+        if sibling_position !== nothing && sibling_position <= position
+            seconds += before_seconds(sibling_names)
+        end
+    end
+    return seconds
+end
+
+# The predicted cost and the subtracted `self` of a candidate. The cost is the reach cost of each node on its path, and
+# of its next free child: the unclaimed child of the lowest known position. An unlikely candidate has no known next
+# child, so the pass reaches past all its known children, and then one guessed gap more. The subtracted `self` is the
+# next free child's, if the timings know it's a leaf.
+function candidate_seconds(candidate::Candidate)::Tuple{Float64, Float64}
+    cost = sum(reach_seconds(candidate.names[1:depth]) for depth in 1:length(candidate.names); init = 0.0)
+
+    next_child_names = nothing
+    next_position = typemax(Int)
+    for (child_name, child) in mirror_node(candidate.names).children
+        child_names = vcat(candidate.names, [child_name])
+        position = child_position(child_names)
+        if !child.is_claimed && matches_prefixes(child_names) && position !== nothing && position < next_position
+            next_child_names = child_names
+            next_position = position
+        end
     end
 
-    candidate = !node.is_ended && (isempty(names) || !isempty(node.children)) ? names : nothing
-    is_finished = node.is_ended
-    for child_name in sort!(collect(keys(node.children)))
-        child = node.children[child_name]
-        if !child.is_finished
-            child_candidate = refresh_mirror!(child, vcat(names, [child_name]))
-            if candidate === nothing
-                candidate = child_candidate
+    if next_child_names === nothing
+        for child_name in keys(mirror_node(candidate.names).children)
+            cost += before_seconds(vcat(candidate.names, [child_name]))
+        end
+        return (cost + guessed_before_seconds(candidate.names), 0.0)
+    end
+
+    cost += reach_seconds(next_child_names)
+    leaf_segment = segment_times(:selfs, join(next_child_names, "/"))
+    return (cost, leaf_segment === nothing ? 0.0 : mean_seconds(leaf_segment))
+end
+
+# Picks the likely candidate with the lowest score: its cost minus its subtracted `self`. If no candidate is likely,
+# picks the unlikely one with the lowest cost. Ties go to the first candidate, in pre-order with the children in name
+# order. Returns the candidate, its cost and its subtracted `self`.
+function choose_candidate(candidates::Vector{Candidate})::Tuple{Candidate, Float64, Float64}
+    best = nothing
+    for is_likely in (true, false)
+        for candidate in candidates
+            if candidate.is_likely == is_likely
+                cost, subtracted_seconds = candidate_seconds(candidate)
+                score = cost - subtracted_seconds
+                if best === nothing || score < best[1]
+                    best = (score, candidate, cost, subtracted_seconds)
+                end
             end
-            is_finished = is_finished && child.is_finished
+        end
+        if best !== nothing
+            return (best[2], best[3], best[4])
         end
     end
-    node.is_finished = is_finished
-    return candidate
+    return error("NestedTests: no candidate to choose from")  # untested
 end
 
 # Runs passes until the root is finished. Sleeps while no node has free work.
@@ -587,23 +774,33 @@ function run_parallel_tests()::Nothing
 
     RUNNER_DIRECTORY = claim_runner_directory()
     write_timing_lines("start\t$(wall_clock())\t$(@sprintf("%.3f", time() - LOADED_TIME))")
+    MIRROR.is_claimed = true
+    MIRROR.is_complete = true
+    for (name, _) in REGISTERED_TESTS
+        if matches_prefixes([name])
+            MIRROR.children[name] = MirrorNode()
+        end
+    end
+
     RUN_TIMINGS = RunTimings()
     empty!(TIMING_OFFSETS)
     load_prior_timings!()
+    learn_children!(collect(keys(PRIOR_TIMINGS.positions)))
     status = "error"
     try
         while true
-            refresh_run_timings!()
-            path = refresh_mirror!(MIRROR, String[])
+            learn_children!(refresh_run_timings!())
+            candidates = Candidate[]
+            refresh_mirror!(MIRROR, String[], candidates)
             if MIRROR.is_finished
                 break
             end
-            if path === nothing
+            if isempty(candidates)
                 sleep_start_time = time()
                 sleep(0.5)
                 write_timing_lines("sleep\t$(wall_clock(sleep_start_time))\t$(wall_clock())")
             else
-                run_pass(path)
+                run_pass(choose_candidate(candidates)...)
             end
         end
         status = isempty(FAILED_PATHS) ? "passed" : "failed"
@@ -628,8 +825,10 @@ function run_parallel_tests()::Nothing
     return nothing
 end
 
-# Runs one pass along the path. The root's code calls the registered top-level tests in order.
-function run_pass(path::Vector{String})::Nothing
+# Runs one pass along the path of a candidate, with its predicted cost and subtracted `self`. The root's code calls the
+# registered top-level tests in order.
+function run_pass(candidate::Candidate, cost::Float64, subtracted_seconds::Float64)::Nothing
+    path = candidate.names
     global PASS_PATH
     global DEPTH
     global FULL_NAME
@@ -681,9 +880,9 @@ function run_pass(path::Vector{String})::Nothing
                     wall_clock(),
                     isnan(PASS_REACH_SECONDS) ? "fruitless" : "claim",
                     join(path, "/"),
-                    "",  # likely or unlikely
-                    "",  # the predicted cost
-                    "",  # the subtracted self time
+                    candidate.is_likely ? "likely" : "unlikely",
+                    @sprintf("%.6f", cost),
+                    @sprintf("%.6f", subtracted_seconds),
                     isnan(PASS_REACH_SECONDS) ? "" : @sprintf("%.6f", PASS_REACH_SECONDS),
                     PASS_ENDED_PATH,
                     lstrip(PASS_END_MARKER, '.'),
@@ -751,7 +950,9 @@ function parallel_nested_test(code::Function, name::AbstractString)::Nothing
     end
 
     end_node(names, end_marker)
-    mirror_node(names).is_ended = true
+    ended_node = mirror_node(names)
+    ended_node.is_ended = true
+    ended_node.is_complete = true
     PASS_ENDED_PATH = join(names, "/")
     PASS_END_MARKER = end_marker
     return throw(DoneNestedTestException(true))
@@ -767,12 +968,12 @@ function enter_parallel_node(names::Vector{String})::Bool
         return names[depth] == PASS_PATH[depth]
     end
 
-    parent = mirror_node(names[1:(end - 1)])
-    if !matches_prefixes(names) || haskey(parent.children, names[end])
+    child = mirror_node(names)
+    if !matches_prefixes(names) || child.is_claimed
         return false
     end
     is_claimed = claim_node(names)
-    parent.children[names[end]] = MirrorNode()
+    child.is_claimed = true
     if !is_claimed
         return false
     end

@@ -415,7 +415,7 @@ function pass_tests()::Nothing
     run_nested_tests()
     @test ran_names == ["top/b", "top/c"]
     @test NestedTests.CLAIMED_CASES == Dict("top" => 2)
-    @test claimed_state(String[]) == (["top"], ".complete")
+    @test claimed_state(String[]) == (["top"], "")
     @test claimed_state(["top"]) == (["a", "b", "c"], ".complete")
     @test claimed_state(["top", "a"]) == (String[], ".success")
     @test claimed_state(["top", "b"]) == (String[], ".success")
@@ -481,12 +481,11 @@ function timing_tests()::Nothing
     @test lines[end][[1, 3]] == ["exit", "passed"]
 
     passes = [line for line in lines if line[1] == "pass"]
-    @test [(pass[4], pass[5], pass[10], pass[11]) for pass in passes] == [
-        ("claim", "", "top/a", "success"),
-        ("fruitless", "", "", "complete"),
-        ("claim", "top", "top/b", "success"),
-        ("claim", "top", "top/c", "success"),
-        ("fruitless", "top", "top", "complete"),
+    @test [(pass[4], pass[5], pass[6], pass[10], pass[11]) for pass in passes] == [
+        ("claim", "", "likely", "top/a", "success"),
+        ("claim", "top", "unlikely", "top/b", "success"),
+        ("claim", "top", "unlikely", "top/c", "success"),
+        ("fruitless", "top", "unlikely", "top", "complete"),
     ]
     @test all(pass[9] != "" for pass in passes if pass[4] == "claim")
     @test all(pass[9] == "" for pass in passes if pass[4] == "fruitless")
@@ -498,7 +497,7 @@ function timing_tests()::Nothing
 
     @test [(line[2], line[4]) for line in lines if line[1] == "self"] ==
           [("top/a", "cold"), ("top/b", "cold"), ("top/c", "cold")]
-    @test [line[2] for line in lines if line[1] == "after"] == ["", "top"]
+    @test [line[2] for line in lines if line[1] == "after"] == ["top"]
     @test !any(line[1] == "sleep" for line in lines)
 
     run_directory = prepared_run(["top/a"])
@@ -593,6 +592,64 @@ end
 
 reading_tests()
 
+function register_choice_tree()::Nothing
+    nested_test("x") do
+        for child in ("a", "b")
+            nested_test(child) do
+                push!(ran_names, test_name())
+                return nothing
+            end
+        end
+        return nothing
+    end
+    nested_test("y") do
+        push!(ran_names, test_name())
+        return nothing
+    end
+    return nothing
+end
+
+# Runs one runner on the choice tree, after an older run with the given timing lines. Another runner already ran
+# `x/a`. So the candidates are the root (its next free child is `y`) and `x` (the prior names `x/b`). Returns the
+# pass lines.
+function run_choice(prior_lines::Vector{String})::Vector{Vector{String}}
+    parent_directory = mktempdir()
+    write_older_run(joinpath(parent_directory, "old"), [prior_lines])
+    run_directory = joinpath(parent_directory, "current")
+    test_prefixes(["-r", run_directory])
+    mkpath(joinpath(run_directory, "claims", "x", "a"))
+    touch(joinpath(run_directory, "claims", "x", "a", ".success"))
+    empty!(ran_names)
+    register_choice_tree()
+    run_nested_tests()
+    test_prefixes(String[])
+    return [line for line in timing_lines(run_directory, "1") if line[1] == "pass"]
+end
+
+function choice_tests()::Nothing
+    befores = ["before\tx\t1\t1.0\tcold", "before\ty\t2\t1.0\tcold", "before\tx/b\t2\t0.5\tcold"]
+
+    # The root costs the `before` of `x` and `y`, 2 seconds. `x` costs its own `before`, then the `before` of `x/a`
+    # and `x/b`: 11.5 seconds.
+    passes = run_choice(vcat(befores, ["before\tx/a\t1\t10.0\tcold"]))
+    @test ran_names == ["y", "x/b"]
+    @test passes[1][[5, 6, 7, 8]] == ["", "likely", "2.000000", "0.000000"]
+
+    # Now `x` costs 1.6 seconds, less than the root.
+    passes = run_choice(vcat(befores, ["before\tx/a\t1\t0.1\tcold"]))
+    @test ran_names == ["x/b", "y"]
+    @test passes[1][[5, 6, 7, 8]] == ["x", "likely", "1.600000", "0.000000"]
+
+    # A long leaf `y` lowers the root's score to 2 - 5 = -3, so it starts first.
+    passes = run_choice(vcat(befores, ["before\tx/a\t1\t0.1\tcold", "self\ty\t5.0\tcold"]))
+    @test ran_names == ["y", "x/b"]
+    @test passes[1][[5, 6, 7, 8]] == ["", "likely", "2.000000", "5.000000"]
+
+    return nothing
+end
+
+choice_tests()
+
 # Starts several runners of one run in child processes, and returns whether each succeeded, and its output.
 function run_runners(script::String, count::Int)::Vector{Tuple{Bool, String}}
     script_path, script_io = mktemp()
@@ -656,8 +713,11 @@ nested_test("runners") do
     @test cases == 3 + 9 + 27
     @test readdir(joinpath(run_directory, "runners")) == ["1", "2", "3"]
 
-    for (_, _, files) in walkdir(joinpath(run_directory, "claims"))
-        @test count(file -> file in (".success", ".complete"), files) == 1
+    claims_directory = joinpath(run_directory, "claims")
+    for (directory, _, files) in walkdir(claims_directory)
+        if directory != claims_directory
+            @test count(file -> file in (".success", ".complete"), files) == 1
+        end
     end
 end
 
