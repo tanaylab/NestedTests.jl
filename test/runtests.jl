@@ -206,6 +206,110 @@ end
 run_nested_tests()
 @test seen_names == ["parent", "parent", "parent"]
 
+# Calls `test_prefixes`, and returns what it printed.
+function printed_by_test_prefixes(arguments::Vector{String})::String
+    path, io = mktemp()
+    try
+        redirect_stdout(io) do
+            return test_prefixes(arguments)
+        end
+    finally
+        close(io)
+    end
+    return read(path, String)
+end
+
+# These change the prefixes, so they can't run inside a `nested_test`.
+function arguments_tests()::Nothing
+    base_directory = mktempdir()
+
+    test_prefixes(["--", "a/b", "-c/d"])
+    @test NestedTests.RUN_PREFIXES == [["a", "b"], ["-c", "d"]]
+    @test NestedTests.RUN_DIRECTORY == ""
+
+    @test_throws "too many arguments" test_prefixes(["a/b", "--", "-c/d"])
+
+    @test_throws "unrecognized option -x" test_prefixes(["-x"])
+    @test_throws "--continue requires --run" test_prefixes(["-c", base_directory])
+
+    run_directory = joinpath(base_directory, "runs", "first")
+    @test printed_by_test_prefixes(["-r", run_directory, "a/b"]) == "NestedTests run directory: $(run_directory)\n"
+    @test NestedTests.RUN_DIRECTORY == run_directory
+    @test NestedTests.CONTINUE_DIRECTORY == ""
+    @test read(joinpath(run_directory, "prefixes"), String) == "a/b\n"
+    @test !ispath(joinpath(run_directory, "continue"))
+    @test readdir(run_directory) == ["prefixes"]
+
+    test_prefixes(["--run", run_directory])
+    @test NestedTests.RUN_PREFIXES == [["a", "b"]]
+
+    test_prefixes(["--run=$(run_directory)", "a/b"])
+    @test NestedTests.RUN_PREFIXES == [["a", "b"]]
+
+    @test_throws "has the prefixes: a/b" test_prefixes(["-r", run_directory, "a/c"])
+
+    cd(base_directory) do
+        @test printed_by_test_prefixes(["-r", "relative"]) == "NestedTests run directory: $(pwd())/relative\n"
+        @test isfile(joinpath(pwd(), "relative", "prefixes"))
+        @test read(joinpath(pwd(), "relative", "prefixes"), String) == ""
+        test_prefixes(["-r", "relative"])
+        @test isempty(NestedTests.RUN_PREFIXES)
+        return nothing
+    end
+
+    continued_directory = joinpath(base_directory, "runs", "continued")
+    test_prefixes(["-r", continued_directory, "-c", run_directory])
+    @test NestedTests.RUN_PREFIXES == [["a", "b"]]
+    @test NestedTests.CONTINUE_DIRECTORY == run_directory
+    @test read(joinpath(continued_directory, "continue"), String) == "$(run_directory)\n"
+    @test read(joinpath(continued_directory, "prefixes"), String) == "a/b\n"
+
+    test_prefixes(["-r", continued_directory])
+    @test NestedTests.CONTINUE_DIRECTORY == run_directory
+    @test_throws "continues: $(run_directory)" test_prefixes(["-r", continued_directory, "-c", continued_directory])
+    @test_throws "the run $(run_directory) continues: \n" test_prefixes(["-r", run_directory, "-c", continued_directory])
+
+    test_prefixes(["-r", joinpath(base_directory, "runs", "inside"), "-c", run_directory, "a/b/c"])
+    @test NestedTests.RUN_PREFIXES == [["a", "b", "c"]]
+
+    @test_throws "the prefix a is not inside the prefixes of the continued run" test_prefixes([
+        "-r",
+        joinpath(base_directory, "runs", "outside"),
+        "-c",
+        run_directory,
+        "a",
+    ])
+    @test !ispath(joinpath(base_directory, "runs", "outside"))
+
+    @test_throws "not a run directory: $(base_directory)" test_prefixes([
+        "-r",
+        joinpath(base_directory, "runs", "not_continued"),
+        "-c",
+        base_directory,
+    ])
+
+    waiting_directory = joinpath(base_directory, "runs", "waiting")
+    mkdir(waiting_directory)
+    writer = @async begin
+        sleep(0.5)
+        write(joinpath(waiting_directory, "prefixes"), "late\n")
+        return nothing
+    end
+    test_prefixes(["-r", waiting_directory])
+    wait(writer)
+    @test NestedTests.RUN_PREFIXES == [["late"]]
+
+    write(joinpath(run_directory, "status"), "passed\n")
+    @test_throws "has ended; use a new run directory" test_prefixes(["-r", run_directory])
+
+    test_prefixes(String[])
+    @test NestedTests.RUN_DIRECTORY == ""
+    @test isempty(NestedTests.RUN_PREFIXES)
+    return nothing
+end
+
+arguments_tests()
+
 # Runs a script in a fresh Julia process, and returns whether it succeeded, and its output.
 function run_script(script::String)::Tuple{Bool, String}
     output = IOBuffer()

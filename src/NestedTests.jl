@@ -9,6 +9,7 @@ export test_name
 export test_prefixes
 export abort_on_first_failure
 
+using ArgParse
 using Printf
 using Test
 
@@ -41,15 +42,185 @@ struct DoneNestedTestException <: Exception
     is_case::Bool
 end
 
-"""
-    test_prefixes(prefixes::Vector{String})::Nothing
+# The absolute path of the parallel run directory, or empty for a serial run.
+RUN_DIRECTORY::String = ""
 
-Specify prefixes for the tests to run. Only tests whose [`test_name`](@ref) matches any of these prefixes will be run.
-If the vector is empty (the default), all the tests will be run.
+# The absolute path of the older run directory that this run continues, or empty.
+CONTINUE_DIRECTORY::String = ""
+
 """
-function test_prefixes(prefixes::Vector{String})::Nothing
+    test_prefixes(arguments::Vector{String})::Nothing
+
+Specify the arguments of the run, usually `ARGS`. Each plain argument is a prefix of the tests to run. Only tests whose
+[`test_name`](@ref) matches any of these prefixes will be run. If there are no prefixes (the default), all the tests
+will be run.
+
+The flags are:
+
+  - `-r <dir>` or `--run <dir>`: create the parallel run directory `<dir>`, or join it if it already exists. Without
+    it, the tests run serially, in this process.
+  - `-c <dir>` or `--continue <dir>`: when creating the run, continue the older run in `<dir>`. With no prefixes, the
+    run inherits the older run's prefixes. Otherwise, each prefix must lie inside one of the older run's prefixes.
+  - `--`: ends the flags. Every argument after it is a prefix, even if it starts with `-`.
+
+An unknown flag is an error. The prefixes must be given together, either before the flags or after them. A relative
+directory is resolved against the current directory. The absolute run directory is printed first.
+
+A runner that joins an existing run inherits its prefixes and its `--continue` directory. If it gives them too, they
+must be the same.
+"""
+function test_prefixes(arguments::Vector{String})::Nothing
     global RUN_PREFIXES
+    global RUN_DIRECTORY
+    global CONTINUE_DIRECTORY
+
+    parsed_arguments = parse_args(arguments, arguments_settings())
+    prefixes = parsed_arguments["prefixes"]::Vector{String}
+    run_directory = parsed_arguments["run"]::Union{String, Nothing}
+    continue_directory = parsed_arguments["continue"]::Union{String, Nothing}
+
+    RUN_DIRECTORY = ""
+    CONTINUE_DIRECTORY = ""
+
+    if run_directory === nothing
+        if continue_directory !== nothing
+            error("NestedTests: --continue requires --run")
+        end
+    else
+        RUN_DIRECTORY = abspath(run_directory)
+        println("NestedTests run directory: $(RUN_DIRECTORY)")
+        prefixes, CONTINUE_DIRECTORY = create_or_join_run(
+            RUN_DIRECTORY,
+            continue_directory === nothing ? "" : abspath(continue_directory),
+            prefixes,
+        )
+    end
+
     RUN_PREFIXES = Vector{SubString{String}}[split(prefix, "/") for prefix in prefixes]
+    return nothing
+end
+
+function arguments_settings()::ArgParseSettings
+    settings = ArgParseSettings(; prog = "runtests.jl", exc_handler = ArgParse.debug_handler)
+    @add_arg_table! settings begin
+        "--run", "-r"
+        arg_type = String
+        help = "create the parallel run directory, or join it if it already exists"
+        "--continue", "-c"
+        arg_type = String
+        help = "when creating the run, continue the older run in this directory"
+        "prefixes"
+        arg_type = String
+        nargs = '*'
+        help = "the prefixes of the tests to run"
+    end
+    return settings
+end
+
+# Creates the run directory, or joins it if another runner created it first. Returns the run's prefixes and its
+# `--continue` directory.
+function create_or_join_run(
+    run_directory::String,
+    continue_directory::String,
+    prefixes::Vector{String},
+)::Tuple{Vector{String}, String}
+    run_prefixes = prefixes
+    if continue_directory != ""
+        older_prefixes = read_run_prefixes(continue_directory)
+        if isempty(prefixes)
+            run_prefixes = older_prefixes
+        else
+            check_continued_prefixes(continue_directory, older_prefixes, prefixes)
+        end
+    end
+
+    mkpath(dirname(run_directory))
+    try
+        mkdir(run_directory)
+    catch exception
+        if exception isa Base.IOError && exception.code == Base.UV_EEXIST
+            return join_run(run_directory, continue_directory, prefixes)
+        end
+        rethrow(exception)
+    end
+
+    if continue_directory != ""
+        write(joinpath(run_directory, "continue"), continue_directory * "\n")
+    end
+    temporary_path, temporary_io = mktemp(run_directory)
+    write(temporary_io, join([prefix * "\n" for prefix in run_prefixes]))
+    close(temporary_io)
+    mv(temporary_path, joinpath(run_directory, "prefixes"))
+
+    return (run_prefixes, continue_directory)
+end
+
+# Joins a run another runner created. Waits until its creator has written its prefixes.
+function join_run(
+    run_directory::String,
+    continue_directory::String,
+    prefixes::Vector{String},
+)::Tuple{Vector{String}, String}
+    prefixes_path = joinpath(run_directory, "prefixes")
+    while !isfile(prefixes_path)
+        sleep(0.1)
+    end
+
+    if isfile(joinpath(run_directory, "status"))
+        error("NestedTests: the run $(run_directory) has ended; use a new run directory")
+    end
+
+    run_prefixes = read_run_prefixes(run_directory)
+    if !isempty(prefixes) && prefixes != run_prefixes
+        error(
+            "NestedTests: the run $(run_directory) has the prefixes: $(join(run_prefixes, " "))\n" *
+            "Give the same prefixes, or none",
+        )
+    end
+
+    continue_path = joinpath(run_directory, "continue")
+    run_continue_directory = isfile(continue_path) ? readchomp(continue_path) : ""
+    if continue_directory != "" && continue_directory != run_continue_directory
+        error(
+            "NestedTests: the run $(run_directory) continues: $(run_continue_directory)\n" *
+            "Give the same --continue, or none",
+        )
+    end
+
+    return (run_prefixes, run_continue_directory)
+end
+
+function read_run_prefixes(run_directory::String)::Vector{String}
+    prefixes_path = joinpath(run_directory, "prefixes")
+    if !isfile(prefixes_path)
+        error("NestedTests: not a run directory: $(run_directory)")
+    end
+    return readlines(prefixes_path)
+end
+
+# Fails unless each of the prefixes lies inside one of the prefixes of the older run. An older run with no prefixes ran
+# everything.
+function check_continued_prefixes(
+    continue_directory::String,
+    older_prefixes::Vector{String},
+    prefixes::Vector{String},
+)::Nothing
+    if isempty(older_prefixes)
+        return nothing
+    end
+    older_prefixes_names = [split(older_prefix, "/") for older_prefix in older_prefixes]
+    for prefix in prefixes
+        prefix_names = String.(split(prefix, "/"))
+        if !any(
+            length(prefix_names) >= length(older_prefix_names) && matches_prefix(prefix_names, older_prefix_names) for
+            older_prefix_names in older_prefixes_names
+        )
+            error(
+                "NestedTests: the prefix $(prefix) is not inside the prefixes of the continued run " *
+                "$(continue_directory): $(join(older_prefixes, " "))",
+            )
+        end
+    end
     return nothing
 end
 
