@@ -64,6 +64,9 @@ RUN_DIRECTORY::String = ""
 # The absolute path of the older run directory that this run continues, or empty.
 CONTINUE_DIRECTORY::String = ""
 
+# This runner's directory in the run, `runners/<number>`, or empty for a serial run.
+RUNNER_DIRECTORY::String = ""
+
 """
     test_prefixes(arguments::Vector{String})::Nothing
 
@@ -89,14 +92,17 @@ function test_prefixes(arguments::Vector{String})::Nothing
     global RUN_PREFIXES
     global RUN_DIRECTORY
     global CONTINUE_DIRECTORY
+    global RUNNER_DIRECTORY
 
     parsed_arguments = parse_args(arguments, arguments_settings())
     prefixes = parsed_arguments["prefixes"]::Vector{String}
     run_directory = parsed_arguments["run"]::Union{String, Nothing}
     continue_directory = parsed_arguments["continue"]::Union{String, Nothing}
 
+    unlock_runner_directory()
     RUN_DIRECTORY = ""
     CONTINUE_DIRECTORY = ""
+    RUNNER_DIRECTORY = ""
 
     if run_directory === nothing
         if continue_directory !== nothing
@@ -140,6 +146,8 @@ function create_or_join_run(
     continue_directory::String,
     prefixes::Vector{String},
 )::Tuple{Vector{String}, String}
+    global RUNNER_DIRECTORY
+
     run_prefixes = prefixes
     if continue_directory != ""
         older_prefixes = read_run_prefixes(continue_directory)
@@ -162,10 +170,11 @@ function create_or_join_run(
 
     mkdir(joinpath(run_directory, "claims"))
     mkdir(joinpath(run_directory, "runners"))
+    RUNNER_DIRECTORY = claim_runner_directory()
     if continue_directory != ""
         write(joinpath(run_directory, "continue"), continue_directory * "\n")
     end
-    temporary_path, temporary_io = mktemp(run_directory)
+    temporary_path, temporary_io = mktemp(RUNNER_DIRECTORY)
     write(temporary_io, join([prefix * "\n" for prefix in run_prefixes]))
     close(temporary_io)
     mv(temporary_path, joinpath(run_directory, "prefixes"))
@@ -173,14 +182,23 @@ function create_or_join_run(
     return (run_prefixes, continue_directory)
 end
 
-# Joins a run another runner created. Waits until its creator has written its prefixes.
+# Joins a run another runner created. Waits until its creator has written its prefixes. Fails if the creator died
+# first, or if the directory holds anything a run being created doesn't. Then claims a runner directory.
 function join_run(
     run_directory::String,
     continue_directory::String,
     prefixes::Vector{String},
 )::Tuple{Vector{String}, String}
+    global RUNNER_DIRECTORY
+
     prefixes_path = joinpath(run_directory, "prefixes")
     while !isfile(prefixes_path)
+        if !isempty(setdiff(readdir(run_directory), ("claims", "runners", "continue", "prefixes")))
+            error("NestedTests: not a run directory: $(run_directory)")
+        end
+        if is_runner_dead(joinpath(run_directory, "runners", "1"))
+            error("NestedTests: the creator of the run $(run_directory) died before writing its prefixes")
+        end
         sleep(0.1)
     end
 
@@ -205,6 +223,7 @@ function join_run(
         )
     end
 
+    RUNNER_DIRECTORY = claim_runner_directory()
     return (run_prefixes, run_continue_directory)
 end
 
@@ -336,9 +355,6 @@ const FAILED_PATHS = String[]
 # The wall-clock time NestedTests was loaded, to measure how long loading the tests took.
 LOADED_TIME::Float64 = 0.0
 
-# This runner's directory in the run, `runners/<number>`.
-RUNNER_DIRECTORY::String = ""
-
 # For each node the current pass entered, when its current segment started, and how many children it called so far.
 const SEGMENT_STARTS_NS = UInt64[]
 const CHILD_POSITIONS = Int[]
@@ -357,18 +373,72 @@ PASS_REACH_SECONDS::Float64 = NaN
 PASS_ENDED_PATH::String = ""
 PASS_END_MARKER::String = ""
 
-# Takes the first free runner number in the run, by creating its directory.
+# The operations of `flock`.
+const LOCK_EXCLUSIVE = Cint(2)
+const LOCK_NON_BLOCKING = Cint(4)
+
+# The open lock file of this runner, which holds its lock while the runner lives.
+RUNNER_LOCK_IO::Union{IOStream, Nothing} = nothing
+
+# Tries to take the exclusive lock of an open file, without waiting. Returns whether it got the lock.
+function try_lock(io::IOStream)::Bool
+    return ccall(:flock, Cint, (Cint, Cint), Base.cconvert(Cint, fd(io)), LOCK_EXCLUSIVE | LOCK_NON_BLOCKING) == 0
+end
+
+# Takes the runner's lock for its whole life, then writes its host and process id into the lock file. So a lock file
+# that has content had its lock taken.
+function lock_runner_directory(runner_directory::String)::Nothing
+    global RUNNER_LOCK_IO
+    io = open(joinpath(runner_directory, "lock"), "a")
+    if !try_lock(io)
+        error("NestedTests: can't lock the new runner directory: $(runner_directory)")  # untested
+    end
+    println(io, "$(gethostname()) $(getpid())")
+    flush(io)
+    RUNNER_LOCK_IO = io
+    return nothing
+end
+
+# Releases this runner's lock, if it holds one.
+function unlock_runner_directory()::Nothing
+    global RUNNER_LOCK_IO
+    if RUNNER_LOCK_IO !== nothing
+        close(RUNNER_LOCK_IO)
+        RUNNER_LOCK_IO = nothing
+    end
+    return nothing
+end
+
+# Whether another runner is dead: its lock file has content, but its lock can be taken. A missing or empty lock file
+# belongs to a runner that is still starting. A runner never asks this of itself: over NFS, a process would get its
+# own lock.
+function is_runner_dead(runner_directory::String)::Bool
+    lock_path = joinpath(runner_directory, "lock")
+    if !isfile(lock_path) || filesize(lock_path) == 0
+        return false
+    end
+    return open(lock_path, "r+") do io
+        return try_lock(io)
+    end
+end
+
+# Takes the first free runner number in the run, by creating its directory, and locks it.
 function claim_runner_directory()::String
     number = 1
     while true
         runner_directory = joinpath(RUN_DIRECTORY, "runners", string(number))
+        is_claimed = false
         try
             mkdir(runner_directory)
-            return runner_directory
+            is_claimed = true
         catch exception
             if !(exception isa Base.IOError && exception.code == Base.UV_EEXIST)
                 rethrow(exception)  # untested
             end
+        end
+        if is_claimed
+            lock_runner_directory(runner_directory)
+            return runner_directory
         end
         number += 1
     end
@@ -555,6 +625,9 @@ function refresh_run_timings!()::Vector{String}
         if isfile(timings_path)
             lines, TIMING_OFFSETS[timings_path] = read_timing_lines(timings_path, get(TIMING_OFFSETS, timings_path, 0))
             for line in lines
+                if startswith(line, "exit\t")
+                    push!(EXITED_RUNNERS, runner)
+                end
                 new_path = add_timing_line!(RUN_TIMINGS, line)
                 if new_path !== nothing
                     push!(new_paths, new_path)
@@ -563,6 +636,34 @@ function refresh_run_timings!()::Vector{String}
         end
     end
     return new_paths
+end
+
+# The runners of this run whose `exit` line was read. A runner releases its lock only after writing it.
+const EXITED_RUNNERS = Set{String}()
+
+# Returns the name of another runner of this run that died, or `nothing`. A runner that wrote its `exit` line, then
+# released its lock, isn't dead. So a free lock counts only after rereading the timings shows no `exit` line.
+function find_dead_runner()::Union{String, Nothing}
+    runners_directory = joinpath(RUN_DIRECTORY, "runners")
+    for runner in readdir(runners_directory)
+        runner_directory = joinpath(runners_directory, runner)
+        if runner_directory != RUNNER_DIRECTORY && !(runner in EXITED_RUNNERS) && is_runner_dead(runner_directory)
+            learn_children!(refresh_run_timings!())
+            if !(runner in EXITED_RUNNERS)
+                return runner
+            end
+        end
+    end
+    return nothing
+end
+
+# Aborts the run: every runner stops before its next pass. The first reason stays.
+function abort_run(reason::String)::Nothing
+    abort_path = joinpath(RUN_DIRECTORY, "abort")
+    if !isfile(abort_path)
+        write(abort_path, reason * "\n")
+    end
+    return nothing
 end
 
 # Updates the mirror of a node and of its unfinished claimed descendants, and collects the candidates. Lists only the
@@ -763,16 +864,15 @@ end
 # Runs passes until the root is finished. Sleeps while no node has free work.
 function run_parallel_tests()::Nothing
     global MIRROR
-    global RUNNER_DIRECTORY
     global RUN_TIMINGS
     MIRROR = MirrorNode()
     empty!(CLAIMED_CASES)
     empty!(FAILED_PATHS)
     empty!(MEASURED_SEGMENTS)
     empty!(TIMING_LINES)
+    empty!(EXITED_RUNNERS)
     start_time_ns = time_ns()
 
-    RUNNER_DIRECTORY = claim_runner_directory()
     write_timing_lines("start\t$(wall_clock())\t$(@sprintf("%.3f", time() - LOADED_TIME))")
     MIRROR.is_claimed = true
     MIRROR.is_complete = true
@@ -786,9 +886,10 @@ function run_parallel_tests()::Nothing
     empty!(TIMING_OFFSETS)
     load_prior_timings!()
     learn_children!(collect(keys(PRIOR_TIMINGS.positions)))
+    abort_path = joinpath(RUN_DIRECTORY, "abort")
     status = "error"
     try
-        while true
+        while !isfile(abort_path)
             learn_children!(refresh_run_timings!())
             candidates = Candidate[]
             refresh_mirror!(MIRROR, String[], candidates)
@@ -796,26 +897,38 @@ function run_parallel_tests()::Nothing
                 break
             end
             if isempty(candidates)
+                dead_runner = find_dead_runner()
+                if dead_runner !== nothing
+                    abort_run("the runner $(dead_runner) died")
+                    break
+                end
                 sleep_start_time = time()
                 sleep(0.5)
                 write_timing_lines("sleep\t$(wall_clock(sleep_start_time))\t$(wall_clock())")
             else
+                failures_count = length(FAILED_PATHS)
                 run_pass(choose_candidate(candidates)...)
+                if ABORT_ON_FIRST_FAILURE && length(FAILED_PATHS) > failures_count
+                    abort_run("the test $(FAILED_PATHS[end]) failed")
+                end
             end
         end
-        status = isempty(FAILED_PATHS) ? "passed" : "failed"
+        status = isfile(abort_path) ? "aborted" : isempty(FAILED_PATHS) ? "passed" : "failed"
     finally
         write_timing_lines("exit\t$(wall_clock())\t$(status)")
+        unlock_runner_directory()
     end
 
     cases = sum(values(CLAIMED_CASES); init = 0)
-    if !isempty(FAILED_PATHS)
-        throw(
-            Test.FallbackTestSetException(
-                "NestedTests runner: $(length(FAILED_PATHS)) failed out of $(cases) claimed test cases: " *
-                join(FAILED_PATHS, " "),
-            ),
-        )
+    if status == "aborted" || !isempty(FAILED_PATHS)
+        message = "NestedTests runner: $(length(FAILED_PATHS)) failed out of $(cases) claimed test cases"
+        if !isempty(FAILED_PATHS)
+            message *= ": $(join(FAILED_PATHS, " "))"
+        end
+        if status == "aborted"
+            message *= "\nThe run was aborted: $(readchomp(abort_path))"
+        end
+        throw(Test.FallbackTestSetException(message))
     end
     elapsed_time_s = (time_ns() - start_time_ns) / 1e9
     printstyled(

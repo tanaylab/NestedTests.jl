@@ -290,6 +290,7 @@ function arguments_tests()::Nothing
 
     waiting_directory = joinpath(base_directory, "runs", "waiting")
     mkdir(waiting_directory)
+    mkdir(joinpath(waiting_directory, "runners"))
     writer = @async begin
         sleep(0.5)
         write(joinpath(waiting_directory, "prefixes"), "late\n")
@@ -649,6 +650,76 @@ function choice_tests()::Nothing
 end
 
 choice_tests()
+
+# Writes a lock file of a runner that took its lock and died.
+function write_dead_runner(runner_directory::String)::Nothing
+    write(joinpath(mkpath(runner_directory), "lock"), "host 1\n")
+    return nothing
+end
+
+function dead_runner_tests()::Nothing
+    runner_directory = mktempdir()
+    @test !NestedTests.is_runner_dead(runner_directory)
+    touch(joinpath(runner_directory, "lock"))
+    @test !NestedTests.is_runner_dead(runner_directory)
+
+    script = "using NestedTests; NestedTests.lock_runner_directory($(repr(runner_directory))); sleep(60)"
+    command = `$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) -e $(script)`
+    holder = run(pipeline(command; stdout = devnull, stderr = devnull); wait = false)
+    while filesize(joinpath(runner_directory, "lock")) == 0
+        sleep(0.1)
+    end
+    @test !NestedTests.is_runner_dead(runner_directory)
+    kill(holder)
+    wait(holder)
+    @test NestedTests.is_runner_dead(runner_directory)
+
+    run_directory = prepared_run(["top/a"])
+    write_dead_runner(joinpath(run_directory, "runners", "7"))
+    register_tree()
+    @test_throws "The run was aborted: the runner 7 died" run_nested_tests()
+    @test ran_names == ["top/b", "top/c"]
+    @test readchomp(joinpath(run_directory, "abort")) == "the runner 7 died"
+    @test timing_lines(run_directory, "1")[end][[1, 3]] == ["exit", "aborted"]
+
+    run_directory = prepared_run(String[])
+    write(joinpath(run_directory, "abort"), "another reason\n")
+    register_tree()
+    @test_throws "The run was aborted: another reason" run_nested_tests()
+    @test isempty(ran_names)
+
+    run_directory = prepared_run(String[])
+    nested_test("top") do
+        nested_test("a") do
+            @test true == false
+        end
+        nested_test("b") do
+            push!(ran_names, test_name())
+            return nothing  # untested
+        end
+    end
+    @test_throws "1 failed out of 2 claimed test cases: top/a" begin
+        println("Ignore the test failure:")
+        abort_on_first_failure(true)
+        run_nested_tests()
+    end
+    abort_on_first_failure(false)
+    @test isempty(ran_names)
+    @test readchomp(joinpath(run_directory, "abort")) == "the test top/a failed"
+
+    run_directory = joinpath(mktempdir(), "run")
+    write_dead_runner(joinpath(run_directory, "runners", "1"))
+    @test_throws "died before writing its prefixes" test_prefixes(["-r", run_directory])
+
+    run_directory = mktempdir()
+    write(joinpath(run_directory, "notes.txt"), "")
+    @test_throws "NestedTests: not a run directory: $(run_directory)" test_prefixes(["-r", run_directory])
+
+    test_prefixes(String[])
+    return nothing
+end
+
+dead_runner_tests()
 
 # Starts several runners of one run in child processes, and returns whether each succeeded, and its output.
 function run_runners(script::String, count::Int)::Vector{Tuple{Bool, String}}
