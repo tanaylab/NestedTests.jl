@@ -238,7 +238,7 @@ function arguments_tests()::Nothing
     @test NestedTests.CONTINUE_DIRECTORY == ""
     @test read(joinpath(run_directory, "prefixes"), String) == "a/b\n"
     @test !ispath(joinpath(run_directory, "continue"))
-    @test readdir(run_directory) == ["claims", "prefixes"]
+    @test readdir(run_directory) == ["claims", "prefixes", "runners"]
 
     test_prefixes(["--run", run_directory])
     @test NestedTests.RUN_PREFIXES == [["a", "b"]]
@@ -465,6 +465,59 @@ end
 
 pass_tests()
 
+# The lines of a runner's timing file, split into their columns.
+function timing_lines(run_directory::String, runner::String)::Vector{Vector{String}}
+    return [String.(split(line, "\t")) for line in readlines(joinpath(run_directory, "runners", runner, "timings.tsv"))]
+end
+
+function timing_tests()::Nothing
+    run_directory = prepared_run(String[])
+    register_tree()
+    run_nested_tests()
+    @test readdir(joinpath(run_directory, "runners")) == ["1"]
+
+    lines = timing_lines(run_directory, "1")
+    @test lines[1][1] == "start"
+    @test lines[end][[1, 3]] == ["exit", "passed"]
+
+    passes = [line for line in lines if line[1] == "pass"]
+    @test [(pass[4], pass[5], pass[10], pass[11]) for pass in passes] == [
+        ("claim", "", "top/a", "success"),
+        ("fruitless", "", "", "complete"),
+        ("claim", "top", "top/b", "success"),
+        ("claim", "top", "top/c", "success"),
+        ("fruitless", "top", "top", "complete"),
+    ]
+    @test all(pass[9] != "" for pass in passes if pass[4] == "claim")
+    @test all(pass[9] == "" for pass in passes if pass[4] == "fruitless")
+
+    befores = [line for line in lines if line[1] == "before"]
+    @test Dict(before[2] => before[3] for before in befores) ==
+          Dict("top" => "1", "top/a" => "1", "top/b" => "2", "top/c" => "3")
+    @test [before[5] for before in befores if before[2] == "top/a"] == ["cold", "hot", "hot", "hot"]
+
+    @test [(line[2], line[4]) for line in lines if line[1] == "self"] ==
+          [("top/a", "cold"), ("top/b", "cold"), ("top/c", "cold")]
+    @test [line[2] for line in lines if line[1] == "after"] == ["", "top"]
+    @test !any(line[1] == "sleep" for line in lines)
+
+    run_directory = prepared_run(["top/a"])
+    ender = @async begin
+        sleep(1.0)
+        touch(joinpath(run_directory, "claims", "top", "a", ".success"))
+        return nothing
+    end
+    register_tree()
+    run_nested_tests()
+    wait(ender)
+    @test any(line[1] == "sleep" for line in timing_lines(run_directory, "1"))
+
+    test_prefixes(String[])
+    return nothing
+end
+
+timing_tests()
+
 # Starts several runners of one run in child processes, and returns whether each succeeded, and its output.
 function run_runners(script::String, count::Int)::Vector{Tuple{Bool, String}}
     script_path, script_io = mktemp()
@@ -526,6 +579,7 @@ nested_test("runners") do
         end
     end
     @test cases == 3 + 9 + 27
+    @test readdir(joinpath(run_directory, "runners")) == ["1", "2", "3"]
 
     for (_, _, files) in walkdir(joinpath(run_directory, "claims"))
         @test count(file -> file in (".success", ".complete"), files) == 1

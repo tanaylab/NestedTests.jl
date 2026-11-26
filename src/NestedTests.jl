@@ -161,6 +161,7 @@ function create_or_join_run(
     end
 
     mkdir(joinpath(run_directory, "claims"))
+    mkdir(joinpath(run_directory, "runners"))
     if continue_directory != ""
         write(joinpath(run_directory, "continue"), continue_directory * "\n")
     end
@@ -322,6 +323,82 @@ const CLAIMED_CASES = Dict{String, Int}()
 # The paths of the nodes this runner failed.
 const FAILED_PATHS = String[]
 
+# The wall-clock time NestedTests was loaded, to measure how long loading the tests took.
+LOADED_TIME::Float64 = 0.0
+
+# This runner's directory in the run, `runners/<number>`.
+RUNNER_DIRECTORY::String = ""
+
+# For each node the current pass entered, when its current segment started, and how many children it called so far.
+const SEGMENT_STARTS_NS = UInt64[]
+const CHILD_POSITIONS = Int[]
+
+# The segments this runner measured already. A later measurement of the same segment is hot.
+const MEASURED_SEGMENTS = Set{String}()
+
+# The timing lines of the current pass, appended to the runner's file when the pass ends.
+const TIMING_LINES = String[]
+
+# What the current pass did: when it started, how long it took to make its first claim (or `NaN`), and which node it
+# ended, with which end marker.
+PASS_START_TIME::Float64 = 0.0
+PASS_START_NS::UInt64 = 0
+PASS_REACH_SECONDS::Float64 = NaN
+PASS_ENDED_PATH::String = ""
+PASS_END_MARKER::String = ""
+
+# Takes the first free runner number in the run, by creating its directory.
+function claim_runner_directory()::String
+    number = 1
+    while true
+        runner_directory = joinpath(RUN_DIRECTORY, "runners", string(number))
+        try
+            mkdir(runner_directory)
+            return runner_directory
+        catch exception
+            if !(exception isa Base.IOError && exception.code == Base.UV_EEXIST)
+                rethrow(exception)  # untested
+            end
+        end
+        number += 1
+    end
+end
+
+# Formats a wall-clock time, in seconds since the epoch.
+function wall_clock(epoch_seconds::Float64 = time())::String
+    return @sprintf("%.3f", epoch_seconds)
+end
+
+# Records a measured segment of a node: the `before` of a child (with its position among its siblings), the `after` of
+# a parent, or the `self` of a leaf.
+function record_segment(kind::String, names::Vector{String}, elapsed_ns::UInt64; position::Int = 0)::Nothing
+    path = join(names, "/")
+    key = "$(kind)\t$(path)"
+    temperature = key in MEASURED_SEGMENTS ? "hot" : "cold"
+    push!(MEASURED_SEGMENTS, key)
+    seconds = @sprintf("%.6f", elapsed_ns / 1e9)
+    if kind == "before"
+        push!(TIMING_LINES, "before\t$(path)\t$(position)\t$(seconds)\t$(temperature)")
+    else
+        push!(TIMING_LINES, "$(kind)\t$(path)\t$(seconds)\t$(temperature)")
+    end
+    return nothing
+end
+
+# Appends the timing lines to the runner's file. Each write opens and closes the file, so other runners on other
+# machines see the lines.
+function write_timing_lines(lines::String...)::Nothing
+    append!(TIMING_LINES, lines)
+    open(joinpath(RUNNER_DIRECTORY, "timings.tsv"), "a") do io
+        for line in TIMING_LINES
+            println(io, line)
+        end
+        return nothing
+    end
+    empty!(TIMING_LINES)
+    return nothing
+end
+
 # The mirror node of a path, created as needed.
 function mirror_node(names::Vector{String})::MirrorNode
     node = MIRROR
@@ -362,21 +439,34 @@ end
 # Runs passes until the root is finished. Sleeps while no node has free work.
 function run_parallel_tests()::Nothing
     global MIRROR
+    global RUNNER_DIRECTORY
     MIRROR = MirrorNode()
     empty!(CLAIMED_CASES)
     empty!(FAILED_PATHS)
+    empty!(MEASURED_SEGMENTS)
+    empty!(TIMING_LINES)
     start_time_ns = time_ns()
 
-    while true
-        path = refresh_mirror!(MIRROR, String[])
-        if MIRROR.is_finished
-            break
+    RUNNER_DIRECTORY = claim_runner_directory()
+    write_timing_lines("start\t$(wall_clock())\t$(@sprintf("%.3f", time() - LOADED_TIME))")
+    status = "error"
+    try
+        while true
+            path = refresh_mirror!(MIRROR, String[])
+            if MIRROR.is_finished
+                break
+            end
+            if path === nothing
+                sleep_start_time = time()
+                sleep(0.5)
+                write_timing_lines("sleep\t$(wall_clock(sleep_start_time))\t$(wall_clock())")
+            else
+                run_pass(path)
+            end
         end
-        if path === nothing
-            sleep(0.5)
-        else
-            run_pass(path)
-        end
+        status = isempty(FAILED_PATHS) ? "passed" : "failed"
+    finally
+        write_timing_lines("exit\t$(wall_clock())\t$(status)")
     end
 
     cases = sum(values(CLAIMED_CASES); init = 0)
@@ -401,11 +491,23 @@ function run_pass(path::Vector{String})::Nothing
     global PASS_PATH
     global DEPTH
     global FULL_NAME
+    global PASS_START_TIME
+    global PASS_START_NS
+    global PASS_REACH_SECONDS
+    global PASS_ENDED_PATH
+    global PASS_END_MARKER
 
     PASS_PATH = path
     DEPTH = 1
+    PASS_START_TIME = time()
+    PASS_START_NS = time_ns()
+    PASS_REACH_SECONDS = NaN
+    PASS_ENDED_PATH = ""
+    PASS_END_MARKER = ""
     push!(SIBLINGS_NAMES, Set{String}())
     push!(CALLED_CHILD, false)
+    push!(SEGMENT_STARTS_NS, time_ns())
+    push!(CHILD_POSITIONS, 0)
     try
         for (name, code) in REGISTERED_TESTS
             parallel_nested_test(code, name)
@@ -413,8 +515,10 @@ function run_pass(path::Vector{String})::Nothing
         if !isempty(path)
             error("NestedTests: the test tree changed during the run: $(join(path, "/")) wasn't reached")
         end
+        record_segment("after", String[], time_ns() - SEGMENT_STARTS_NS[end])
         end_node(String[], ".complete")
         MIRROR.is_ended = true
+        PASS_END_MARKER = ".complete"
     catch exception
         if !(exception isa DoneNestedTestException)
             rethrow(exception)
@@ -423,8 +527,28 @@ function run_pass(path::Vector{String})::Nothing
         empty!(TEST_NAMES)
         empty!(SIBLINGS_NAMES)
         empty!(CALLED_CHILD)
+        empty!(SEGMENT_STARTS_NS)
+        empty!(CHILD_POSITIONS)
         FULL_NAME = ""  # NOLINT
         DEPTH = 0
+        write_timing_lines(
+            join(
+                [
+                    "pass",
+                    wall_clock(PASS_START_TIME),
+                    wall_clock(),
+                    isnan(PASS_REACH_SECONDS) ? "fruitless" : "claim",
+                    join(path, "/"),
+                    "",  # likely or unlikely
+                    "",  # the predicted cost
+                    "",  # the subtracted self time
+                    isnan(PASS_REACH_SECONDS) ? "" : @sprintf("%.6f", PASS_REACH_SECONDS),
+                    PASS_ENDED_PATH,
+                    lstrip(PASS_END_MARKER, '.'),
+                ],
+                "\t",
+            ),
+        )
     end
     return nothing
 end
@@ -434,6 +558,8 @@ end
 function parallel_nested_test(code::Function, name::AbstractString)::Nothing
     global FULL_NAME
     global DEPTH
+    global PASS_ENDED_PATH
+    global PASS_END_MARKER
 
     check_test_name(name, TEST_NAMES)
     if name in SIBLINGS_NAMES[DEPTH]
@@ -443,23 +569,11 @@ function parallel_nested_test(code::Function, name::AbstractString)::Nothing
     CALLED_CHILD[end] = true
 
     names = vcat(TEST_NAMES, [String(name)])
-    depth = length(names)
-    if depth <= length(PASS_PATH)
-        if name != PASS_PATH[depth]
-            return nothing
-        end
-    else
-        parent = mirror_node(TEST_NAMES)
-        if !matches_prefixes(names) || haskey(parent.children, name)
-            return nothing
-        end
-        is_claimed = claim_node(names)
-        parent.children[name] = MirrorNode()
-        if !is_claimed
-            return nothing
-        end
-        CLAIMED_CASES[names[1]] = get(CLAIMED_CASES, names[1], 0) + 1
-        @info "Test $(join(names, "/"))..."
+    CHILD_POSITIONS[end] += 1
+    record_segment("before", names, time_ns() - SEGMENT_STARTS_NS[end]; position = CHILD_POSITIONS[end])
+    if !enter_parallel_node(names)
+        SEGMENT_STARTS_NS[end] = time_ns()
+        return nothing
     end
 
     push!(TEST_NAMES, name)
@@ -467,13 +581,16 @@ function parallel_nested_test(code::Function, name::AbstractString)::Nothing
     DEPTH += 1
     push!(SIBLINGS_NAMES, Set{String}())
     push!(CALLED_CHILD, false)
+    push!(SEGMENT_STARTS_NS, time_ns())
+    push!(CHILD_POSITIONS, 0)
 
     end_marker = ""
     try
         code()
-        if depth < length(PASS_PATH)
+        if length(names) < length(PASS_PATH)
             error("NestedTests: the test tree changed during the run: $(join(PASS_PATH, "/")) wasn't reached")
         end
+        record_segment(CALLED_CHILD[end] ? "after" : "self", names, time_ns() - SEGMENT_STARTS_NS[end])
         end_marker = CALLED_CHILD[end] ? ".complete" : ".success"
     catch exception
         if !(exception isa Test.FallbackTestSetException)
@@ -487,11 +604,43 @@ function parallel_nested_test(code::Function, name::AbstractString)::Nothing
         DEPTH -= 1
         pop!(SIBLINGS_NAMES)
         pop!(CALLED_CHILD)
+        pop!(SEGMENT_STARTS_NS)
+        pop!(CHILD_POSITIONS)
     end
 
     end_node(names, end_marker)
     mirror_node(names).is_ended = true
+    PASS_ENDED_PATH = join(names, "/")
+    PASS_END_MARKER = end_marker
     return throw(DoneNestedTestException(true))
+end
+
+# Whether a parallel pass enters a node. On the path, it enters only the node named there. Below the end of the path,
+# it skips the nodes filtered out by the prefixes and the nodes it knows exist, and tries to claim the rest.
+function enter_parallel_node(names::Vector{String})::Bool
+    global PASS_REACH_SECONDS
+
+    depth = length(names)
+    if depth <= length(PASS_PATH)
+        return names[depth] == PASS_PATH[depth]
+    end
+
+    parent = mirror_node(names[1:(end - 1)])
+    if !matches_prefixes(names) || haskey(parent.children, names[end])
+        return false
+    end
+    is_claimed = claim_node(names)
+    parent.children[names[end]] = MirrorNode()
+    if !is_claimed
+        return false
+    end
+
+    CLAIMED_CASES[names[1]] = get(CLAIMED_CASES, names[1], 0) + 1
+    if isnan(PASS_REACH_SECONDS)
+        PASS_REACH_SECONDS = (time_ns() - PASS_START_NS) / 1e9
+    end
+    @info "Test $(join(names, "/"))..."
+    return true
 end
 
 """
@@ -597,6 +746,8 @@ function run_nested_tests()::Nothing
 end
 
 function __init__()::Nothing
+    global LOADED_TIME
+    LOADED_TIME = time()
     atexit(fail_unran_tests)
     return nothing
 end
