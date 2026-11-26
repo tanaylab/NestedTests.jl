@@ -416,11 +416,8 @@ function pass_tests()::Nothing
     run_nested_tests()
     @test ran_names == ["top/b", "top/c"]
     @test NestedTests.CLAIMED_CASES == Dict("top" => 2)
-    @test claimed_state(String[]) == (["top"], "")
-    @test claimed_state(["top"]) == (["a", "b", "c"], ".complete")
-    @test claimed_state(["top", "a"]) == (String[], ".success")
-    @test claimed_state(["top", "b"]) == (String[], ".success")
-    @test claimed_state(["top", "c"]) == (String[], ".success")
+    @test !ispath(joinpath(NestedTests.RUN_DIRECTORY, "claims"))
+    @test read(joinpath(NestedTests.RUN_DIRECTORY, "status"), String) == "passed\n"
 
     run_directory = prepared_run(["top/a"])
     ender = @async begin
@@ -751,7 +748,8 @@ function continue_tests()::Nothing
         ],
     )
 
-    run_directory = joinpath(base_directory, "continued")
+    # In another parent directory, so the passed run doesn't prune the older run the next tests continue.
+    run_directory = joinpath(mktempdir(), "continued")
     test_prefixes(["-r", run_directory, "-c", older_directory])
     @test claimed_state(String[]) == (["other", "top"], "")
     @test claimed_state(["top"]) == (["a", "gone"], "")
@@ -838,6 +836,48 @@ end
 
 finish_tests()
 
+function prune_tests()::Nothing
+    parent_directory = mktempdir()
+    write_claimed_run(joinpath(parent_directory, "covered"), ["top/a"], ["top/a" => ".success"])
+    write(joinpath(parent_directory, "covered", "status"), "passed\n")
+    write_claimed_run(joinpath(parent_directory, "full"), String[], ["top/a" => ".fail"])
+    write(joinpath(parent_directory, "full", "status"), "failed\n")
+    write_claimed_run(joinpath(parent_directory, "other"), ["other"], Pair{String, String}[])
+    write_claimed_run(joinpath(parent_directory, "going"), ["top/b"], Pair{String, String}[])
+    touch(joinpath(mkpath(joinpath(parent_directory, "going", "runners", "1")), "lock"))
+    write_claimed_run(joinpath(parent_directory, "dead"), ["top/c"], Pair{String, String}[])
+    write_dead_runner(joinpath(parent_directory, "dead", "runners", "1"))
+    sleep(0.1)
+
+    run_directory = joinpath(parent_directory, "current")
+    test_prefixes(["-r", run_directory, "top"])
+    @test read(joinpath(parent_directory, ".gitignore"), String) == "*\n"
+    empty!(ran_names)
+    register_tree()
+    run_nested_tests()
+    @test readdir(parent_directory) == [".gitignore", "current", "full", "going", "other"]
+    @test readdir(run_directory) == ["prefixes", "runners", "status"]
+
+    write(joinpath(parent_directory, ".gitignore"), "kept\n")
+    failed_directory = joinpath(parent_directory, "failed")
+    test_prefixes(["-r", failed_directory])
+    @test read(joinpath(parent_directory, ".gitignore"), String) == "kept\n"
+    nested_test("top") do
+        @test true == false
+    end
+    @test_throws "top/... : 1 failed out of 1 test cases" begin
+        println("Ignore the test failure:")
+        run_nested_tests()
+    end
+    @test readdir(parent_directory) == [".gitignore", "current", "failed", "full", "going", "other"]
+    @test readdir(failed_directory) == ["claims", "prefixes", "runners", "status"]
+
+    test_prefixes(String[])
+    return nothing
+end
+
+prune_tests()
+
 # Starts several runners of one run in child processes, and returns whether each succeeded, and its output.
 function run_runners(script::String, count::Int)::Vector{Tuple{Bool, String}}
     script_path, script_io = mktemp()
@@ -904,12 +944,26 @@ nested_test("runners") do
     @test count(result -> occursin("x/... : all 13 test cases passed", result[2]), results) == 1
     @test read(joinpath(run_directory, "status"), String) == "passed\n"
 
-    claims_directory = joinpath(run_directory, "claims")
-    for (directory, _, files) in walkdir(claims_directory)
-        if directory != claims_directory
-            @test count(file -> file in (".success", ".complete"), files) == 1
+    @test !ispath(joinpath(run_directory, "claims"))
+    ended_paths = Set{String}()
+    for runner in ("1", "2", "3")
+        for line in timing_lines(run_directory, runner)
+            if line[1] == "pass"
+                @test line[11] in ("success", "complete")
+                push!(ended_paths, line[10])
+            end
         end
     end
+    @test ended_paths == Set(
+        vcat(
+            ["$(top)" for top in ("x", "y", "z")],
+            ["$(top)/$(middle)" for top in ("x", "y", "z") for middle in ("1", "2", "3")],
+            [
+                "$(top)/$(middle)/$(leaf)" for top in ("x", "y", "z") for middle in ("1", "2", "3") for
+                leaf in ("p", "q", "r")
+            ],
+        ),
+    )
 end
 
 # Runs a script in a fresh Julia process, and returns whether it succeeded, and its output.

@@ -193,6 +193,12 @@ function create_or_join_run(
         rethrow(exception)
     end
 
+    # The parent of the runs ignores itself, so a package's own `.gitignore` never needs to change.
+    gitignore_path = joinpath(dirname(run_directory), ".gitignore")
+    if !ispath(gitignore_path)
+        write(gitignore_path, "*\n")
+    end
+
     mkdir(joinpath(run_directory, "claims"))
     mkdir(joinpath(run_directory, "runners"))
     RUNNER_DIRECTORY = claim_runner_directory()
@@ -1122,6 +1128,8 @@ function finish_run(start_time_ns::UInt64)::Nothing
     if !is_passed
         throw(Test.FallbackTestSetException(join(failed_lines, "\n")))
     end
+    rm(joinpath(RUN_DIRECTORY, "claims"); recursive = true)
+    prune_older_runs()
 
     elapsed_time_s = (time_ns() - start_time_ns) / 1e9
     printstyled(
@@ -1130,6 +1138,60 @@ function finish_run(start_time_ns::UInt64)::Nothing
         color = :green,
     )
     return nothing
+end
+
+# Deletes the older runs beside this one that this run's prefixes cover. A run is older by the `ctime` of its `prefixes`.
+# A run still going, with no `status` and a live runner, is kept.
+function prune_older_runs()::Nothing
+    parent_directory = dirname(RUN_DIRECTORY)
+    run_prefixes = read_run_prefixes(RUN_DIRECTORY)
+    run_time = stat(joinpath(RUN_DIRECTORY, "prefixes")).ctime
+    for name in readdir(parent_directory)
+        run_directory = joinpath(parent_directory, name)
+        prefixes_path = joinpath(run_directory, "prefixes")
+        if run_directory == RUN_DIRECTORY || !isfile(prefixes_path) || stat(prefixes_path).ctime >= run_time
+            continue
+        end
+        if !does_cover(run_prefixes, readlines(prefixes_path))
+            continue
+        end
+        if !isfile(joinpath(run_directory, "status")) && has_live_runner(run_directory)
+            continue
+        end
+        rm(run_directory; recursive = true)
+    end
+    return nothing
+end
+
+# Whether prefixes cover older prefixes: each older prefix lies inside one of them. No prefixes cover everything, and
+# older prefixes of none are covered only by none.
+function does_cover(prefixes::Vector{String}, older_prefixes::Vector{String})::Bool
+    if isempty(prefixes)
+        return true
+    end
+    if isempty(older_prefixes)
+        return false
+    end
+    prefixes_names = [split(prefix, "/") for prefix in prefixes]
+    return all(older_prefixes) do older_prefix
+        older_names = String.(split(older_prefix, "/"))
+        return any(
+            length(older_names) >= length(prefix_names) && matches_prefix(older_names, prefix_names) for
+            prefix_names in prefixes_names
+        )
+    end
+end
+
+# Whether a run has a runner that may still be live: one with a lock file that isn't dead.
+function has_live_runner(run_directory::String)::Bool
+    runners_directory = joinpath(run_directory, "runners")
+    if !isdir(runners_directory)
+        return false
+    end
+    return any(readdir(runners_directory)) do runner
+        runner_directory = joinpath(runners_directory, runner)
+        return isfile(joinpath(runner_directory, "lock")) && !is_runner_dead(runner_directory)
+    end
 end
 
 # Runs one pass along the path of a candidate, with its predicted cost and subtracted `self`. The root's code calls the
