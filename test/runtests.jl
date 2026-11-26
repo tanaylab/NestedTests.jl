@@ -456,7 +456,7 @@ function pass_tests()::Nothing
             return nothing  # untested
         end
     end
-    @test_throws "NestedTests runner: 1 failed out of 2 claimed test cases: failing" begin
+    @test_throws "failing/... : 1 failed out of 2 test cases" begin
         println("Ignore the test failure:")
         run_nested_tests()
     end
@@ -700,7 +700,7 @@ function dead_runner_tests()::Nothing
             return nothing  # untested
         end
     end
-    @test_throws "1 failed out of 2 claimed test cases: top/a" begin
+    @test_throws "top/... : 1 failed out of 2 test cases" begin
         println("Ignore the test failure:")
         abort_on_first_failure(true)
         run_nested_tests()
@@ -799,6 +799,45 @@ end
 
 continue_tests()
 
+# Calls a function, and returns what it printed.
+function printed_by(action::Function)::String
+    path, io = mktemp()
+    try
+        redirect_stdout(io) do
+            return action()
+        end
+    finally
+        close(io)
+    end
+    return read(path, String)
+end
+
+function finish_tests()::Nothing
+    run_directory = prepared_run(["top/a"]; ended = ["top/a"])
+    other_directory = mkpath(joinpath(run_directory, "runners", "2"))
+    write(joinpath(other_directory, "results"), "status\tpassed\ncases\ttop\t2\n")
+    write(joinpath(other_directory, "timings.tsv"), "exit\t1.0\tpassed\n")
+    register_tree()
+    printed = printed_by(run_nested_tests)
+
+    runner_directory = joinpath(run_directory, "runners", "1")
+    @test occursin(
+        "NestedTests runner 1: 2 claimed test cases, 0 failed; log: $(joinpath(runner_directory, "log"))\n",
+        printed,
+    )
+    @test occursin("top/... : all 4 test cases passed\n", printed)
+    @test occursin("NestedTests run: all 4 test cases passed in ", printed)
+    @test ran_names == ["top/b", "top/c"]
+    @test read(joinpath(runner_directory, "results"), String) == "status\tpassed\ncases\ttop\t2\n"
+    @test occursin("Test top/b...", read(joinpath(runner_directory, "log"), String))
+    @test read(joinpath(run_directory, "status"), String) == "passed\n"
+
+    test_prefixes(String[])
+    return nothing
+end
+
+finish_tests()
+
 # Starts several runners of one run in child processes, and returns whether each succeeded, and its output.
 function run_runners(script::String, count::Int)::Vector{Tuple{Bool, String}}
     script_path, script_io = mktemp()
@@ -853,7 +892,7 @@ nested_test("runners") do
 
     cases = 0
     for (_, output) in results
-        found = match(r"all (\d+) claimed test cases passed", output)
+        found = match(r"NestedTests runner \d+: (\d+) claimed test cases, 0 failed", output)
         @test found !== nothing
         if found !== nothing
             cases += parse(Int, found[1])
@@ -861,6 +900,9 @@ nested_test("runners") do
     end
     @test cases == 3 + 9 + 27
     @test readdir(joinpath(run_directory, "runners")) == ["1", "2", "3"]
+    @test count(result -> occursin("NestedTests run: all 39 test cases passed", result[2]), results) == 1
+    @test count(result -> occursin("x/... : all 13 test cases passed", result[2]), results) == 1
+    @test read(joinpath(run_directory, "status"), String) == "passed\n"
 
     claims_directory = joinpath(run_directory, "claims")
     for (directory, _, files) in walkdir(claims_directory)

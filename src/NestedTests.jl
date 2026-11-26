@@ -10,6 +10,7 @@ export test_prefixes
 export abort_on_first_failure
 
 using ArgParse
+using Logging
 using Printf
 using Test
 
@@ -67,6 +68,9 @@ CONTINUE_DIRECTORY::String = ""
 # This runner's directory in the run, `runners/<number>`, or empty for a serial run.
 RUNNER_DIRECTORY::String = ""
 
+# Whether this runner created the run. The creator also ends it.
+IS_CREATOR::Bool = false
+
 """
     test_prefixes(arguments::Vector{String})::Nothing
 
@@ -96,6 +100,7 @@ function test_prefixes(arguments::Vector{String})::Nothing
     global RUN_DIRECTORY
     global CONTINUE_DIRECTORY
     global RUNNER_DIRECTORY
+    global IS_CREATOR
 
     parsed_arguments = parse_args(arguments, arguments_settings())
     prefixes = parsed_arguments["prefixes"]::Vector{String}
@@ -107,6 +112,7 @@ function test_prefixes(arguments::Vector{String})::Nothing
     RUN_DIRECTORY = ""
     CONTINUE_DIRECTORY = ""
     RUNNER_DIRECTORY = ""
+    IS_CREATOR = false
 
     if is_expanded && continue_directory === nothing
         error("NestedTests: --expand requires --continue")
@@ -159,6 +165,7 @@ function create_or_join_run(
     is_expanded::Bool,
 )::Tuple{Vector{String}, String}
     global RUNNER_DIRECTORY
+    global IS_CREATOR
 
     # The prefixes the arguments require the run to have, or `nothing` if they let a joiner inherit the run's.
     requested_prefixes = isempty(prefixes) ? nothing : prefixes
@@ -189,6 +196,7 @@ function create_or_join_run(
     mkdir(joinpath(run_directory, "claims"))
     mkdir(joinpath(run_directory, "runners"))
     RUNNER_DIRECTORY = claim_runner_directory()
+    IS_CREATOR = true
     if continue_directory != ""
         copy_passed_leaves(continue_directory, run_prefixes)
         write(joinpath(run_directory, "continue"), continue_directory * "\n")
@@ -941,53 +949,184 @@ function run_parallel_tests()::Nothing
     empty!(TIMING_OFFSETS)
     load_prior_timings!()
     learn_children!(collect(keys(PRIOR_TIMINGS.positions)))
-    abort_path = joinpath(RUN_DIRECTORY, "abort")
+
+    runner_name = basename(RUNNER_DIRECTORY)
+    log_path = joinpath(RUNNER_DIRECTORY, "log")
     status = "error"
     try
-        while !isfile(abort_path)
-            learn_children!(refresh_run_timings!())
-            candidates = Candidate[]
-            refresh_mirror!(MIRROR, String[], candidates)
-            if MIRROR.is_finished
-                break
-            end
-            if isempty(candidates)
-                dead_runner = find_dead_runner()
-                if dead_runner !== nothing
-                    abort_run("the runner $(dead_runner) died")
-                    break
-                end
-                sleep_start_time = time()
-                sleep(0.5)
-                write_timing_lines("sleep\t$(wall_clock(sleep_start_time))\t$(wall_clock())")
-            else
-                failures_count = length(FAILED_PATHS)
-                run_pass(choose_candidate(candidates)...)
-                if ABORT_ON_FIRST_FAILURE && length(FAILED_PATHS) > failures_count
-                    abort_run("the test $(FAILED_PATHS[end]) failed")
+        open(log_path, "a") do log_io
+            redirect_stdout(log_io) do
+                redirect_stderr(log_io) do
+                    with_logger(ConsoleLogger(log_io)) do
+                        status = run_passes()
+                        return nothing
+                    end
                 end
             end
         end
-        status = isfile(abort_path) ? "aborted" : isempty(FAILED_PATHS) ? "passed" : "failed"
+    catch exception
+        abort_run("the runner $(runner_name) failed: $(sprint(showerror, exception))")
+        rethrow(exception)
     finally
+        write_results(status)
         write_timing_lines("exit\t$(wall_clock())\t$(status)")
-        unlock_runner_directory()
+        if !IS_CREATOR || status == "error"
+            unlock_runner_directory()
+        end
+        if IS_CREATOR && status == "error"
+            write(joinpath(RUN_DIRECTORY, "status"), "failed\n")
+        end
     end
 
     cases = sum(values(CLAIMED_CASES); init = 0)
-    if status == "aborted" || !isempty(FAILED_PATHS)
-        message = "NestedTests runner: $(length(FAILED_PATHS)) failed out of $(cases) claimed test cases"
-        if !isempty(FAILED_PATHS)
-            message *= ": $(join(FAILED_PATHS, " "))"
+    println(
+        "NestedTests runner $(runner_name): $(cases) claimed test cases, $(length(FAILED_PATHS)) failed; " *
+        "log: $(log_path)",
+    )
+    if IS_CREATOR
+        try
+            finish_run(start_time_ns)
+        finally
+            unlock_runner_directory()
         end
-        if status == "aborted"
-            message *= "\nThe run was aborted: $(readchomp(abort_path))"
-        end
-        throw(Test.FallbackTestSetException(message))
+    elseif status != "passed"
+        throw(Test.FallbackTestSetException("NestedTests runner $(runner_name): $(status); log: $(log_path)"))
     end
+    return nothing
+end
+
+# Runs passes until the root is finished, or the run is aborted. Sleeps while no node has free work. Returns the
+# runner's status: passed, failed or aborted.
+function run_passes()::String
+    abort_path = joinpath(RUN_DIRECTORY, "abort")
+    while !isfile(abort_path)
+        learn_children!(refresh_run_timings!())
+        candidates = Candidate[]
+        refresh_mirror!(MIRROR, String[], candidates)
+        if MIRROR.is_finished
+            break
+        end
+        if isempty(candidates)
+            dead_runner = find_dead_runner()
+            if dead_runner !== nothing
+                abort_run("the runner $(dead_runner) died")
+                break
+            end
+            sleep_start_time = time()
+            sleep(0.5)
+            write_timing_lines("sleep\t$(wall_clock(sleep_start_time))\t$(wall_clock())")
+        else
+            failures_count = length(FAILED_PATHS)
+            run_pass(choose_candidate(candidates)...)
+            if ABORT_ON_FIRST_FAILURE && length(FAILED_PATHS) > failures_count
+                abort_run("the test $(FAILED_PATHS[end]) failed")
+            end
+        end
+    end
+    return isfile(abort_path) ? "aborted" : isempty(FAILED_PATHS) ? "passed" : "failed"
+end
+
+# Writes this runner's results: its status, the cases it claimed per top-level test, and the paths it failed.
+function write_results(status::String)::Nothing
+    open(joinpath(RUNNER_DIRECTORY, "results"), "w") do io
+        println(io, "status\t$(status)")
+        for (top_name, cases) in CLAIMED_CASES
+            println(io, "cases\t$(top_name)\t$(cases)")
+        end
+        for path in FAILED_PATHS
+            println(io, "fail\t$(path)")
+        end
+        return nothing
+    end
+    return nothing
+end
+
+# Ends the run, in the creator. Waits until every other runner has exited or died. Then prints one line per top-level
+# test, and the logs of the runners that didn't pass, writes the run's status, and throws if the run failed.
+function finish_run(start_time_ns::UInt64)::Nothing
+    runners_directory = joinpath(RUN_DIRECTORY, "runners")
+    abort_path = joinpath(RUN_DIRECTORY, "abort")
+    dead_runners = String[]
+    while true
+        refresh_run_timings!()
+        is_waiting = false
+        for runner in readdir(runners_directory)
+            runner_directory = joinpath(runners_directory, runner)
+            if runner_directory == RUNNER_DIRECTORY || runner in EXITED_RUNNERS || runner in dead_runners
+                continue
+            end
+            if is_runner_dead(runner_directory)
+                refresh_run_timings!()
+                if !(runner in EXITED_RUNNERS)
+                    push!(dead_runners, runner)
+                    abort_run("the runner $(runner) died")
+                end
+            else
+                is_waiting = true
+            end
+        end
+        if !is_waiting
+            break
+        end
+        sleep(0.5)
+    end
+
+    cases_per_top = Dict{String, Int}()
+    failed_paths = Set{String}()
+    failed_runners = copy(dead_runners)
+    for runner in readdir(runners_directory)
+        results_path = joinpath(runners_directory, runner, "results")
+        if !isfile(results_path)
+            continue
+        end
+        for line in readlines(results_path)
+            columns = split(line, '\t')
+            if columns[1] == "status" && columns[2] != "passed"
+                push!(failed_runners, runner)
+            elseif columns[1] == "cases"
+                cases_per_top[columns[2]] = get(cases_per_top, columns[2], 0) + parse(Int, columns[3])
+            elseif columns[1] == "fail"
+                push!(failed_paths, columns[2])
+            end
+        end
+    end
+
+    failed_lines = String[]
+    for (top_name, _) in REGISTERED_TESTS
+        if matches_prefixes([top_name])
+            cases = get(cases_per_top, top_name, 0)
+            failures = count(path -> path == top_name || startswith(path, top_name * "/"), failed_paths)
+            if failures == 0
+                printstyled("$(top_name)/... : all $(cases) test cases passed\n"; color = :green)
+            else
+                push!(failed_lines, "$(top_name)/... : $(failures) failed out of $(cases) test cases")
+                printstyled(failed_lines[end] * "\n"; color = :red)
+            end
+        end
+    end
+    unique!(sort!(failed_runners))
+    for runner in failed_runners
+        log_path = joinpath(runners_directory, runner, "log")
+        println("NestedTests log of the runner $(runner):")
+        print(isfile(log_path) ? read(log_path, String) : "(none)\n")
+    end
+
+    if isfile(abort_path)
+        push!(failed_lines, "The run was aborted: $(readchomp(abort_path))")
+    end
+    if !isempty(failed_runners)
+        push!(failed_lines, "The runners that didn't pass: $(join(failed_runners, " "))")
+    end
+    is_passed = isempty(failed_lines) && isempty(failed_runners)
+    write(joinpath(RUN_DIRECTORY, "status"), is_passed ? "passed\n" : "failed\n")
+    if !is_passed
+        throw(Test.FallbackTestSetException(join(failed_lines, "\n")))
+    end
+
     elapsed_time_s = (time_ns() - start_time_ns) / 1e9
     printstyled(
-        "NestedTests runner: all $(cases) claimed test cases passed in $(@sprintf("%.2f", elapsed_time_s)) seconds\n";
+        "NestedTests run: all $(sum(values(cases_per_top); init = 0)) test cases passed " *
+        "in $(@sprintf("%.2f", elapsed_time_s)) seconds\n";
         color = :green,
     )
     return nothing
@@ -1230,8 +1369,10 @@ A failed top-level test doesn't stop the ones after it, unless [`abort_on_first_
 end lists every failed top-level test.
 
 With a run directory (`--run`, see [`test_prefixes`](@ref)), this process is one of the run's runners. Each runner
-claims the tests no other runner has claimed, so no test runs twice. The runner returns once every test in the run has
-ended, in any runner.
+claims the tests no other runner has claimed, so no test runs twice. A runner's test output goes to its log, in the run
+directory, and it prints one line with its counts. It returns once every test in the run has ended, in any runner. The
+runner that created the run then waits for the others, prints one line per top-level test and the logs of the runners
+that didn't pass, and fails if the run did.
 """
 function run_nested_tests()::Nothing
     if RUN_DIRECTORY != ""
