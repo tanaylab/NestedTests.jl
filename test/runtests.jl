@@ -361,19 +361,12 @@ function claims_tests()::Nothing
 
     touch(joinpath(NestedTests.claim_path(["top"]), ".nfs0123"))
     @test claimed_state(["top"]) == (["child"], "")
-    @test !NestedTests.is_finished(["top"])
 
     NestedTests.end_node(["top", "child"], ".success")
     @test claimed_state(["top", "child"]) == (String[], ".success")
-    @test !NestedTests.is_finished(["top"])
 
     NestedTests.end_node(["top"], ".complete")
-    @test NestedTests.is_finished(["top"])
-
-    @test NestedTests.claim_node(["top", "late"])
-    @test !NestedTests.is_finished(["top"])
-    NestedTests.end_node(["top", "late"], ".fail")
-    @test NestedTests.is_finished(["top"])
+    @test claimed_state(["top"]) == (["child"], ".complete")
 
     @test_throws "NestedTests: the file system rejected the claim of the test: top/$("x" ^ 300)" begin
         NestedTests.claim_node(["top", "x"^300])
@@ -384,6 +377,160 @@ function claims_tests()::Nothing
 end
 
 claims_tests()
+
+ran_names::Vector{String} = String[]
+
+function register_tree()::Nothing
+    nested_test("top") do
+        for child in ("a", "b", "c")
+            nested_test(child) do
+                push!(ran_names, test_name())
+                return nothing
+            end
+        end
+        return nothing
+    end
+    return nothing
+end
+
+# Creates a run directory for one runner in this process, with some claims of other runners.
+function prepared_run(claims::Vector{String}; ended::Vector{String} = String[])::String
+    run_directory = joinpath(mktempdir(), "run")
+    test_prefixes(["-r", run_directory])
+    for claim in claims
+        mkpath(joinpath(run_directory, "claims", claim))
+    end
+    for claim in ended
+        touch(joinpath(run_directory, "claims", claim, ".success"))
+    end
+    empty!(ran_names)
+    return run_directory
+end
+
+# One runner in this process, so these call the internals directly. Claims made before the run stand in for other
+# runners.
+function pass_tests()::Nothing
+    prepared_run(["top/a"]; ended = ["top/a"])
+    register_tree()
+    run_nested_tests()
+    @test ran_names == ["top/b", "top/c"]
+    @test NestedTests.CLAIMED_CASES == Dict("top" => 2)
+    @test claimed_state(String[]) == (["top"], ".complete")
+    @test claimed_state(["top"]) == (["a", "b", "c"], ".complete")
+    @test claimed_state(["top", "a"]) == (String[], ".success")
+    @test claimed_state(["top", "b"]) == (String[], ".success")
+    @test claimed_state(["top", "c"]) == (String[], ".success")
+
+    run_directory = prepared_run(["top/a"])
+    ender = @async begin
+        sleep(1.0)
+        touch(joinpath(run_directory, "claims", "top", "a", ".success"))
+        return nothing
+    end
+    register_tree()
+    run_nested_tests()
+    wait(ender)
+    @test ran_names == ["top/b", "top/c"]
+
+    empty!(ran_names)
+    test_prefixes(["-r", joinpath(mktempdir(), "run"), "top/b"])
+    register_tree()
+    run_nested_tests()
+    @test ran_names == ["top/b"]
+    @test NestedTests.CLAIMED_CASES == Dict("top" => 2)
+
+    prepared_run(["top/ghost/child"])
+    register_tree()
+    @test_throws "NestedTests: the test tree changed during the run: top/ghost wasn't reached" run_nested_tests()
+
+    prepared_run(String[])
+    nested_test("failing") do
+        nested_test("first") do
+            return nothing
+        end
+        @test true == false
+        nested_test("second") do
+            return nothing  # untested
+        end
+    end
+    @test_throws "NestedTests runner: 1 failed out of 2 claimed test cases: failing" begin
+        println("Ignore the test failure:")
+        run_nested_tests()
+    end
+    @test claimed_state(["failing"]) == (["first"], ".fail")
+
+    test_prefixes(String[])
+    return nothing
+end
+
+pass_tests()
+
+# Starts several runners of one run in child processes, and returns whether each succeeded, and its output.
+function run_runners(script::String, count::Int)::Vector{Tuple{Bool, String}}
+    script_path, script_io = mktemp()
+    write(script_io, script)
+    close(script_io)
+    command = `$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) $(script_path)`
+    outputs = [IOBuffer() for _ in 1:count]
+    processes = [
+        run(pipeline(ignorestatus(command); stdout = output, stderr = output); wait = false) for output in outputs
+    ]
+    for process in processes
+        wait(process)
+    end
+    return [(success(process), String(take!(output))) for (process, output) in zip(processes, outputs)]
+end
+
+nested_test("runners") do
+    base_directory = mktempdir()
+    run_directory = joinpath(base_directory, "run")
+    log_path = joinpath(base_directory, "leaves.log")
+    script = """
+        using NestedTests
+        test_prefixes(["-r", $(repr(run_directory))])
+        for top in ("x", "y", "z")
+            nested_test(top) do
+                for middle in ("1", "2", "3")
+                    nested_test(middle) do
+                        for leaf in ("p", "q", "r")
+                            nested_test(leaf) do
+                                sleep(0.05)
+                                open($(repr(log_path)), "a") do io
+                                    return println(io, test_name())
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        run_nested_tests()
+        """
+    results = run_runners(script, 3)
+    for (is_success, output) in results
+        @test is_success
+        if !is_success
+            println(output)  # untested
+        end
+    end
+
+    @test sort(readlines(log_path)) ==
+          ["$(top)/$(middle)/$(leaf)" for top in ("x", "y", "z") for middle in ("1", "2", "3") for leaf in ("p", "q", "r")]
+
+    cases = 0
+    for (_, output) in results
+        found = match(r"all (\d+) claimed test cases passed", output)
+        @test found !== nothing
+        if found !== nothing
+            cases += parse(Int, found[1])
+        end
+    end
+    @test cases == 3 + 9 + 27
+
+    for (_, _, files) in walkdir(joinpath(run_directory, "claims"))
+        @test count(file -> file in (".success", ".complete"), files) == 1
+    end
+end
 
 # Runs a script in a fresh Julia process, and returns whether it succeeded, and its output.
 function run_script(script::String)::Tuple{Bool, String}

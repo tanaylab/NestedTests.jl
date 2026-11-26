@@ -297,10 +297,201 @@ function node_state(names::Vector{String})::NodeState
     return NodeState(children, end_marker)
 end
 
-# Whether a node ended, and each of its claimed children is finished too.
-function is_finished(names::Vector{String})::Bool
-    state = node_state(names)
-    return state.end_marker != "" && all(is_finished(vcat(names, [child])) for child in state.children)
+# What a runner knows of a node of the claims tree. A node that ended keeps its children, and a finished node (it ended,
+# and so did all its descendants) never changes, so neither is listed again.
+mutable struct MirrorNode
+    children::Dict{String, MirrorNode}
+    is_ended::Bool
+    is_finished::Bool
+end
+
+MirrorNode() = MirrorNode(Dict{String, MirrorNode}(), false, false)
+
+# This runner's mirror of the claims tree, from the root.
+MIRROR::MirrorNode = MirrorNode()
+
+# The path of the current pass, from the root. The pass enters only the nodes on it, and claims below its end.
+PASS_PATH::Vector{String} = String[]
+
+# For each node the current pass entered, whether its code called a child.
+const CALLED_CHILD = Bool[]
+
+# The number of nodes this runner claimed, per top-level test.
+const CLAIMED_CASES = Dict{String, Int}()
+
+# The paths of the nodes this runner failed.
+const FAILED_PATHS = String[]
+
+# The mirror node of a path, created as needed.
+function mirror_node(names::Vector{String})::MirrorNode
+    node = MIRROR
+    for name in names
+        node = get!(MirrorNode, node.children, name)
+    end
+    return node
+end
+
+# Updates the mirror of a node and of its unfinished descendants. Lists only the nodes that haven't ended. Returns the
+# first candidate in pre-order, with the children in name order, or `nothing`. A candidate is the root or a partial
+# node, which hasn't ended.
+function refresh_mirror!(node::MirrorNode, names::Vector{String})::Union{Vector{String}, Nothing}
+    if !node.is_ended
+        state = node_state(names)
+        for child_name in state.children
+            get!(MirrorNode, node.children, child_name)
+        end
+        node.is_ended = state.end_marker != ""
+    end
+
+    candidate = !node.is_ended && (isempty(names) || !isempty(node.children)) ? names : nothing
+    is_finished = node.is_ended
+    for child_name in sort!(collect(keys(node.children)))
+        child = node.children[child_name]
+        if !child.is_finished
+            child_candidate = refresh_mirror!(child, vcat(names, [child_name]))
+            if candidate === nothing
+                candidate = child_candidate
+            end
+            is_finished = is_finished && child.is_finished
+        end
+    end
+    node.is_finished = is_finished
+    return candidate
+end
+
+# Runs passes until the root is finished. Sleeps while no node has free work.
+function run_parallel_tests()::Nothing
+    global MIRROR
+    MIRROR = MirrorNode()
+    empty!(CLAIMED_CASES)
+    empty!(FAILED_PATHS)
+    start_time_ns = time_ns()
+
+    while true
+        path = refresh_mirror!(MIRROR, String[])
+        if MIRROR.is_finished
+            break
+        end
+        if path === nothing
+            sleep(0.5)
+        else
+            run_pass(path)
+        end
+    end
+
+    cases = sum(values(CLAIMED_CASES); init = 0)
+    if !isempty(FAILED_PATHS)
+        throw(
+            Test.FallbackTestSetException(
+                "NestedTests runner: $(length(FAILED_PATHS)) failed out of $(cases) claimed test cases: " *
+                join(FAILED_PATHS, " "),
+            ),
+        )
+    end
+    elapsed_time_s = (time_ns() - start_time_ns) / 1e9
+    printstyled(
+        "NestedTests runner: all $(cases) claimed test cases passed in $(@sprintf("%.2f", elapsed_time_s)) seconds\n";
+        color = :green,
+    )
+    return nothing
+end
+
+# Runs one pass along the path. The root's code calls the registered top-level tests in order.
+function run_pass(path::Vector{String})::Nothing
+    global PASS_PATH
+    global DEPTH
+    global FULL_NAME
+
+    PASS_PATH = path
+    DEPTH = 1
+    push!(SIBLINGS_NAMES, Set{String}())
+    push!(CALLED_CHILD, false)
+    try
+        for (name, code) in REGISTERED_TESTS
+            parallel_nested_test(code, name)
+        end
+        if !isempty(path)
+            error("NestedTests: the test tree changed during the run: $(join(path, "/")) wasn't reached")
+        end
+        end_node(String[], ".complete")
+        MIRROR.is_ended = true
+    catch exception
+        if !(exception isa DoneNestedTestException)
+            rethrow(exception)
+        end
+    finally
+        empty!(TEST_NAMES)
+        empty!(SIBLINGS_NAMES)
+        empty!(CALLED_CHILD)
+        FULL_NAME = ""  # NOLINT
+        DEPTH = 0
+    end
+    return nothing
+end
+
+# A node in a parallel pass. On the path, it enters only the node named there. Below the end of the path, it claims
+# the first node it can. A node whose code returns, or fails, ends, and so does the pass.
+function parallel_nested_test(code::Function, name::AbstractString)::Nothing
+    global FULL_NAME
+    global DEPTH
+
+    check_test_name(name, TEST_NAMES)
+    if name in SIBLINGS_NAMES[DEPTH]
+        error("NestedTests: two sibling tests have the same name: $(join(vcat(TEST_NAMES, [name]), "/"))")
+    end
+    push!(SIBLINGS_NAMES[DEPTH], String(name))
+    CALLED_CHILD[end] = true
+
+    names = vcat(TEST_NAMES, [String(name)])
+    depth = length(names)
+    if depth <= length(PASS_PATH)
+        if name != PASS_PATH[depth]
+            return nothing
+        end
+    else
+        parent = mirror_node(TEST_NAMES)
+        if !matches_prefixes(names) || haskey(parent.children, name)
+            return nothing
+        end
+        is_claimed = claim_node(names)
+        parent.children[name] = MirrorNode()
+        if !is_claimed
+            return nothing
+        end
+        CLAIMED_CASES[names[1]] = get(CLAIMED_CASES, names[1], 0) + 1
+        @info "Test $(join(names, "/"))..."
+    end
+
+    push!(TEST_NAMES, name)
+    FULL_NAME = join(TEST_NAMES, "/")
+    DEPTH += 1
+    push!(SIBLINGS_NAMES, Set{String}())
+    push!(CALLED_CHILD, false)
+
+    end_marker = ""
+    try
+        code()
+        if depth < length(PASS_PATH)
+            error("NestedTests: the test tree changed during the run: $(join(PASS_PATH, "/")) wasn't reached")
+        end
+        end_marker = CALLED_CHILD[end] ? ".complete" : ".success"
+    catch exception
+        if !(exception isa Test.FallbackTestSetException)
+            rethrow(exception)
+        end
+        end_marker = ".fail"
+        push!(FAILED_PATHS, join(names, "/"))
+    finally
+        pop!(TEST_NAMES)
+        FULL_NAME = join(TEST_NAMES, "/")
+        DEPTH -= 1
+        pop!(SIBLINGS_NAMES)
+        pop!(CALLED_CHILD)
+    end
+
+    end_node(names, end_marker)
+    mirror_node(names).is_ended = true
+    return throw(DoneNestedTestException(true))
 end
 
 """
@@ -352,6 +543,8 @@ function nested_test(code::Function, name::AbstractString)::Nothing
             error("NestedTests: two top-level tests have the same name: $(name)")
         end
         push!(REGISTERED_TESTS, String(name) => code)
+    elseif RUN_DIRECTORY != ""
+        parallel_nested_test(code, name)
     else
         deep_nested_test(code, name)
     end
@@ -367,8 +560,21 @@ so.
 
 A failed top-level test doesn't stop the ones after it, unless [`abort_on_first_failure`](@ref) is set. The error at the
 end lists every failed top-level test.
+
+With a run directory (`--run`, see [`test_prefixes`](@ref)), this process is one of the run's runners. Each runner
+claims the tests no other runner has claimed, so no test runs twice. The runner returns once every test in the run has
+ended, in any runner.
 """
 function run_nested_tests()::Nothing
+    if RUN_DIRECTORY != ""
+        try
+            run_parallel_tests()
+        finally
+            empty!(REGISTERED_TESTS)
+        end
+        return nothing
+    end
+
     failures = String[]
     try
         for (name, code) in REGISTERED_TESTS
