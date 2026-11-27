@@ -1303,11 +1303,11 @@ end
 
 # A duration for the report: tenths of a second under a minute, otherwise minutes and seconds.
 function report_duration(seconds::Float64)::String
-    if seconds < 60
+    if round(seconds; digits = 1) < 60
         return @sprintf("%.1fs", seconds)
     end
-    minutes = floor(Int, seconds / 60)
-    return "$(minutes)m$(lpad(round(Int, seconds - 60 * minutes), 2, '0'))s"
+    minutes, rest_seconds = divrem(round(Int, seconds), 60)
+    return "$(minutes)m$(lpad(rest_seconds, 2, '0'))s"
 end
 
 # The lines of the final report, from all the runners' timing files. All the times but the wall time are summed over

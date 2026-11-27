@@ -998,6 +998,8 @@ function report_tests()::Nothing
         "  speedup 0.8x over an estimated serial 16.0s (40% of the ideal 2x)",
     ]
     @test NestedTests.report_duration(125.0) == "2m05s"
+    @test NestedTests.report_duration(479.6) == "8m00s"
+    @test NestedTests.report_duration(59.96) == "1m00s"
 
     test_prefixes(String[])
     return nothing
