@@ -1591,7 +1591,7 @@ end
 
 # A node in a parallel pass. On the path, it enters only the node named there. Below the end of the path, it claims
 # the first node it can. A node whose code returns, or fails, ends, and so does the pass.
-function parallel_nested_test(code::Function, name::AbstractString)::Nothing
+function parallel_nested_test(@nospecialize(code::Function), name::AbstractString)::Nothing
     global FULL_NAME
     global DEPTH
     global PASS_ENDED_PATH
@@ -1730,7 +1730,7 @@ nested tests.
 
 A top-level `nested_test` doesn't run its test. It registers it, and [`run_nested_tests`](@ref) runs it later.
 """
-function nested_test(code::Function, name::AbstractString)::Nothing
+function nested_test(@nospecialize(code::Function), name::AbstractString)::Nothing
     if DEPTH == 0
         check_test_name(name, String[])
         if any(registered_name == name for (registered_name, _) in REGISTERED_TESTS)
@@ -1816,7 +1816,7 @@ function fail_unran_tests(exit_code::Integer)::Nothing
     return nothing
 end
 
-function top_nested_test(code::Function, name::AbstractString)::Nothing
+function top_nested_test(@nospecialize(code::Function), name::AbstractString)::Nothing
     global FULL_NAME
     global DEPTH
     global CASES
@@ -1883,7 +1883,7 @@ function top_nested_test(code::Function, name::AbstractString)::Nothing
     end
 end
 
-function deep_nested_test(code::Function, name::AbstractString)::Nothing
+function deep_nested_test(@nospecialize(code::Function), name::AbstractString)::Nothing
     global FULL_NAME
     global NEXT_TEST
     global DEPTH
