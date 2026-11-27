@@ -1461,8 +1461,12 @@ function report_lines(cases::Int, end_time::Float64)::Vector{String}
 end
 
 # Deletes the older runs beside this one that this run's prefixes cover. A run is older by the `ctime` of its
-# `prefixes`. A run still going, with no `status` and a live runner, is kept.
+# `prefixes`. A run still going, with no `status` and a live runner, is kept. A continued run deletes nothing, since its
+# timings hold only the tests it ran.
 function prune_older_runs()::Nothing
+    if !isempty(CONTINUE_DIRECTORY)
+        return nothing
+    end
     parent_directory = dirname(RUN_DIRECTORY)
     run_prefixes = read_run_prefixes(RUN_DIRECTORY)
     run_time = stat(joinpath(RUN_DIRECTORY, "prefixes")).ctime

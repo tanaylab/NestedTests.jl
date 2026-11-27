@@ -760,8 +760,7 @@ function continue_tests()::Nothing
         ],
     )
 
-    # In another parent directory, so the passed run doesn't prune the older run the next tests continue.
-    run_directory = joinpath(mktempdir(), "continued")
+    run_directory = joinpath(base_directory, "continued")
     test_prefixes(["-r", run_directory, "-c", older_directory])
     @test claimed_state(String[]) == (["other", "top"], "")
     @test claimed_state(["top"]) == (["a", "gone"], "")
@@ -772,6 +771,7 @@ function continue_tests()::Nothing
     run_nested_tests()
     @test ran_names == ["top/b", "top/c"]
     @test NestedTests.CLAIMED_CASES == Dict("top" => 2)
+    @test readdir(base_directory) == [".gitignore", "continued", "older"]
 
     test_prefixes(["-r", joinpath(base_directory, "filtered"), "-c", older_directory, "top"])
     @test claimed_state(String[]) == (["top"], "")
