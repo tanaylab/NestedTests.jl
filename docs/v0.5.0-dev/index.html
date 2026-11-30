@@ -301,6 +301,30 @@
 </code>, grow the older run&#39;s tests. The run covers the union of the older run&#39;s prefixes and the given ones, or all the tests if there are none.
 </li>
 <li>
+<code>-s &lt;fraction&gt;
+</code> or 
+<code>--spread &lt;fraction&gt;
+</code>: with 
+<code>--run
+</code>, where this runner starts in each list of sibling tests, as a fraction of the list, from 0 (the default) up to but not including 1. Spreading the runners, such as giving runner 
+<code>k
+</code> of 
+<code>n
+</code> the fraction 
+<code>(k - 1) / n
+</code>, makes them start on different tests.
+</li>
+<li>
+<code>--claims &lt;dir&gt;
+</code>: when creating the run, keep its claims in a new directory under 
+<code>&lt;dir&gt;
+</code>, and link to it from the run directory. The claims take most of a run&#39;s file operations, so a 
+<code>&lt;dir&gt;
+</code> on the local disk makes a run on one machine faster than a run directory on a network file system. A later 
+<code>--continue
+</code> of the run works only while that directory still exists.
+</li>
+<li>
 <code>--
 </code>: ends the flags. Every argument after it is a prefix, even if it starts with 
 <code>-
@@ -309,8 +333,10 @@
 </ul>
 <p>An unknown flag is an error. The prefixes must be given together, either before the flags or after them. A relative directory is resolved against the current directory. The absolute run directory is printed first.
 </p>
-<p>A runner that joins an existing run inherits its prefixes and its 
+<p>A runner that joins an existing run inherits its prefixes, its 
 <code>--continue
+</code> directory and its 
+<code>--claims
 </code> directory. If it gives them too, they must be the same.
 </p>
 </div>

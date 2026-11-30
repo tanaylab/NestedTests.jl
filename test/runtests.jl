@@ -243,6 +243,17 @@ function arguments_tests()::Nothing
 
     test_prefixes(["--run", run_directory])
     @test NestedTests.RUN_PREFIXES == [["a", "b"]]
+    @test NestedTests.SPREAD_FRACTION == 0
+
+    test_prefixes(["--run", run_directory, "-s", "0.25"])
+    @test NestedTests.SPREAD_FRACTION == 0.25
+    @test_throws "--spread requires --run" test_prefixes(["--spread", "0.25"])
+    @test_throws "--spread must be at least 0 and less than 1: 1.0" test_prefixes(["-r", run_directory, "-s", "1"])
+    @test_throws "--spread must be at least 0 and less than 1: -0.5" test_prefixes([
+        "-r",
+        run_directory,
+        "--spread=-0.5",
+    ])
 
     test_prefixes(["--run=$(run_directory)", "a/b"])
     @test NestedTests.RUN_PREFIXES == [["a", "b"]]
@@ -332,6 +343,17 @@ end
     run_nested_tests()
 end
 
+# The names joined by a tab: 200 bytes are allowed, 201 are too long.
+nested_test("p"^100) do
+    nested_test("c"^99) do
+        return nothing
+    end
+    nested_test("c"^100) do
+        return nothing
+    end
+end
+@test_throws "NestedTests: too long test name: \"$("c"^100)\" in: $("p"^100)" run_nested_tests()
+
 nested_test("duplicate") do
     return nothing
 end
@@ -351,29 +373,35 @@ nested_test("siblings") do
 end
 @test_throws "NestedTests: two sibling tests have the same name: siblings/same" run_nested_tests()
 
-# The children and the end marker of a node.
-function claimed_state(names::Vector{String})::Tuple{Vector{String}, String}
-    state = NestedTests.node_state(names)
-    return (sort(state.children), state.end_marker)
+# The entries of the run's claims, with `/` for the tabs between names, sorted.
+function claimed_entries()::Vector{String}
+    return sort!([replace(entry, '\t' => '/') for entry in readdir(joinpath(NestedTests.RUN_DIRECTORY, "claims"))])
 end
 
 # The claims are internal, so these call them directly, in a run directory that no runner uses.
 function claims_tests()::Nothing
     test_prefixes(["-r", joinpath(mktempdir(), "run")])
+    NestedTests.reset_runner_state!()
 
     @test NestedTests.claim_node(["top"])
     @test !NestedTests.claim_node(["top"])
     @test NestedTests.claim_node(["top", "child"])
-    @test claimed_state(String[]) == (["top"], "")
+    @test claimed_entries() == ["top", "top/child"]
 
-    touch(joinpath(NestedTests.claim_path(["top"]), ".nfs0123"))
-    @test claimed_state(["top"]) == (["child"], "")
+    @test !NestedTests.read_children(["top"])
+    NestedTests.write_children(["top"], ["child", "other"])
+    empty!(NestedTests.CHILDREN_NAMES)
+    @test NestedTests.read_children(["top"])
+    @test NestedTests.CHILDREN_NAMES == Dict("top" => ["child", "other"])
+    @test read(joinpath(NestedTests.RUN_DIRECTORY, "claims", "top.listed"), String) == "child\nother\n"
 
-    NestedTests.end_node(["top", "child"], ".success")
-    @test claimed_state(["top", "child"]) == (String[], ".success")
-
-    NestedTests.end_node(["top"], ".complete")
-    @test claimed_state(["top"]) == (["child"], ".complete")
+    @test !NestedTests.is_ended(["top", "child"])
+    NestedTests.end_node(["top", "child"], true)
+    NestedTests.end_node(["top", "child"], true)
+    empty!(NestedTests.ENDED_PATHS)
+    @test NestedTests.is_ended(["top", "child"])
+    @test NestedTests.ENDED_PATHS == Set(["top/child"])
+    @test claimed_entries() == ["top", "top.listed", "top/child", "top/child.ended", "top/child.failed"]
 
     @test_throws "NestedTests: the file system rejected the claim of the test: top/$("x" ^ 300)" begin
         NestedTests.claim_node(["top", "x"^300])
@@ -400,15 +428,30 @@ function register_tree()::Nothing
     return nothing
 end
 
-# Creates a run directory for one runner in this process, with some claims of other runners.
-function prepared_run(claims::Vector{String}; ended::Vector{String} = String[])::String
+# The lines of a runner's results, without the counters and compile times, which vary from run to run.
+function fixed_results(run_directory::String, runner::String)::Vector{String}
+    lines = readlines(joinpath(run_directory, "runners", runner, "results"))
+    return [line for line in lines if !startswith(line, "counter\t") && !startswith(line, "compile\t")]
+end
+
+# The claim of a node, given its path.
+function claim_of(path::String)::String
+    return NestedTests.claim_path(String.(split(path, "/")))
+end
+
+# Creates a run directory for one runner in this process, with some claims of other runners, and some of them ended.
+function prepared_run(
+    claims::Vector{String};
+    ended::Vector{String} = String[],
+    arguments::Vector{String} = String[],
+)::String
     run_directory = joinpath(mktempdir(), "run")
-    test_prefixes(["-r", run_directory])
-    for claim in claims
-        mkpath(joinpath(run_directory, "claims", claim))
+    test_prefixes(vcat(["-r", run_directory], arguments))
+    for path in claims
+        mkdir(claim_of(path))
     end
-    for claim in ended
-        touch(joinpath(run_directory, "claims", claim, ".success"))
+    for path in ended
+        mkdir("$(claim_of(path)).ended")
     end
     empty!(ran_names)
     return run_directory
@@ -421,14 +464,15 @@ function pass_tests()::Nothing
     register_tree()
     run_nested_tests()
     @test ran_names == ["top/b", "top/c"]
-    @test NestedTests.CLAIMED_CASES == Dict("top" => 2)
+    @test NestedTests.CLAIMED_CASES == Dict("top" => 3)
     @test !ispath(joinpath(NestedTests.RUN_DIRECTORY, "claims"))
     @test read(joinpath(NestedTests.RUN_DIRECTORY, "status"), String) == "passed\n"
 
-    run_directory = prepared_run(["top/a"])
+    # Another runner holds `top/a`, and ends it later.
+    prepared_run(["top/a"])
     ender = @async begin
         sleep(1.0)
-        touch(joinpath(run_directory, "claims", "top", "a", ".success"))
+        mkdir("$(claim_of("top/a")).ended")
         return nothing
     end
     register_tree()
@@ -436,20 +480,82 @@ function pass_tests()::Nothing
     wait(ender)
     @test ran_names == ["top/b", "top/c"]
 
-    empty!(ran_names)
-    test_prefixes(["-r", joinpath(mktempdir(), "run"), "top/b"])
+    prepared_run(String[]; arguments = ["top/b"])
     register_tree()
     run_nested_tests()
     @test ran_names == ["top/b"]
     @test NestedTests.CLAIMED_CASES == Dict("top" => 2)
 
-    # A claim the code never reaches, such as one copied from an older run, is stale: skipped, not an error.
+    # A claim the code never reaches, such as one copied from an older run, is ignored.
     prepared_run(["top/ghost/child"])
     register_tree()
     run_nested_tests()
     @test ran_names == ["top/a", "top/b", "top/c"]
 
-    prepared_run(String[])
+    # The spread starts in the middle of the children, then wraps around.
+    prepared_run(String[]; arguments = ["--spread", "0.5"])
+    register_tree()
+    run_nested_tests()
+    @test ran_names == ["top/b", "top/c", "top/a"]
+
+    # Other runners hold the children from the spread on, so the runner stops spreading, and runs `top/a`.
+    prepared_run(["top/b", "top/c"]; arguments = ["--spread", "0.5"])
+    ender = @async begin
+        sleep(1.0)
+        mkdir("$(claim_of("top/b")).ended")
+        mkdir("$(claim_of("top/c")).ended")
+        return nothing
+    end
+    register_tree()
+    run_nested_tests()
+    wait(ender)
+    @test ran_names == ["top/a"]
+    @test "top" in NestedTests.UNSPREAD_PATHS
+
+    # The same among the top-level tests: another runner holds `second`, so the runner runs `first`.
+    prepared_run(["second"]; arguments = ["--spread", "0.5"])
+    ender = @async begin
+        sleep(1.0)
+        mkdir("$(claim_of("second")).ended")
+        return nothing
+    end
+    for name in ("first", "second")
+        nested_test(name) do
+            push!(ran_names, test_name())
+            return nothing
+        end
+    end
+    run_nested_tests()
+    wait(ender)
+    @test ran_names == ["first"]
+    @test "" in NestedTests.UNSPREAD_PATHS
+
+    # Another runner listed `deep/mid`, and holds both its children, so `deep` is blocked until they end.
+    prepared_run(["deep/mid", "deep/mid/p", "deep/mid/q"])
+    write("$(claim_of("deep/mid")).listed", "p\nq\n")
+    ender = @async begin
+        sleep(1.0)
+        mkdir("$(claim_of("deep/mid/p")).ended")
+        mkdir("$(claim_of("deep/mid/q")).ended")
+        return nothing
+    end
+    nested_test("deep") do
+        nested_test("mid") do
+            for leaf in ("p", "q")
+                nested_test(leaf) do
+                    push!(ran_names, test_name())
+                    return nothing
+                end
+            end
+        end
+    end
+    run_nested_tests()
+    wait(ender)
+    @test isempty(ran_names)
+    @test NestedTests.CLAIMED_CASES == Dict("deep" => 1)
+
+    # A parent that fails while its children are listed ends, and its children never run, so their count is unknown.
+    run_directory = prepared_run(String[])
     nested_test("failing") do
         nested_test("first") do
             return nothing
@@ -459,11 +565,13 @@ function pass_tests()::Nothing
             return nothing
         end
     end
-    @test_throws "failing/... : 1 failed out of 2 test cases" begin
+    @test_throws "failing/... : 1 failed out of ? test cases" begin
         println("Ignore the test failure:")
         run_nested_tests()
     end
-    @test claimed_state(["failing"]) == (["first"], ".fail")
+    @test claimed_entries() == ["failing", "failing.ended", "failing.failed"]
+    @test fixed_results(run_directory, "1") ==
+          ["status\tfailed", "cases\tfailing\t1", "fail\tfailing", "unran\tfailing"]
 
     test_prefixes(String[])
     return nothing
@@ -471,196 +579,57 @@ end
 
 pass_tests()
 
-# The lines of a runner's timing file, split into their columns.
-function timing_lines(run_directory::String, runner::String)::Vector{Vector{String}}
-    return [String.(split(line, "\t")) for line in readlines(joinpath(run_directory, "runners", runner, "timings.tsv"))]
+# The counters in a runner's results, by name.
+function counter_values(run_directory::String, runner::String)::Dict{String, Float64}
+    values = Dict{String, Float64}()
+    for line in readlines(joinpath(run_directory, "runners", runner, "results"))
+        columns = split(line, '\t')
+        if columns[1] == "counter"
+            values[columns[2]] = parse(Float64, columns[3])
+        end
+    end
+    return values
 end
 
-function timing_tests()::Nothing
+function counters_tests()::Nothing
     run_directory = prepared_run(String[])
     register_tree()
     run_nested_tests()
     @test readdir(joinpath(run_directory, "runners")) == ["1"]
+    @test fixed_results(run_directory, "1") == ["status\tpassed", "cases\ttop\t4"]
+    counters = counter_values(run_directory, "1")
+    @test sort!(collect(keys(counters))) == sort!(String.(collect(fieldnames(NestedTests.RunnerCounters))))
+    @test counters["claim_seconds"] > 0
+    @test counters["sleep_seconds"] == 0
+    @test 0 < counters["start_time"] <= counters["end_time"]
 
-    lines = timing_lines(run_directory, "1")
-    @test lines[1][1] == "start"
-    @test lines[end][[1, 3]] == ["exit", "passed"]
-
-    passes = [line for line in lines if line[1] == "pass"]
-    @test [(pass[4], pass[5], pass[6], pass[10], pass[11]) for pass in passes] == [
-        ("claim", "", "likely", "top/a", "success"),
-        ("claim", "top", "unlikely", "top/b", "success"),
-        ("claim", "top", "unlikely", "top/c", "success"),
-        ("fruitless", "top", "unlikely", "top", "complete"),
-    ]
-    @test all(!isempty(pass[9]) for pass in passes if pass[4] == "claim")
-    @test all(isempty(pass[9]) for pass in passes if pass[4] == "fruitless")
-
-    befores = [line for line in lines if line[1] == "before"]
-    @test Dict(before[2] => before[3] for before in befores) ==
-          Dict("top" => "1", "top/a" => "1", "top/b" => "2", "top/c" => "3")
-    @test [before[5] for before in befores if before[2] == "top/a"] == ["cold", "hot", "hot", "hot"]
-
-    selfs = [(line[2], line[4]) for line in lines if line[1] == "self"]
-    @test selfs == [("top/a", "cold"), ("top/b", "cold"), ("top/c", "cold")]
-    @test [line[2] for line in lines if line[1] == "after"] == ["top"]
-    @test !any(line[1] == "sleep" for line in lines)
-
+    # Another runner holds `top/a`, so the passes it blocks run no case, and the runner sleeps between them.
     run_directory = prepared_run(["top/a"])
     ender = @async begin
         sleep(1.0)
-        touch(joinpath(run_directory, "claims", "top", "a", ".success"))
+        mkdir("$(claim_of("top/a")).ended")
         return nothing
     end
     register_tree()
     run_nested_tests()
     wait(ender)
-    @test any(line[1] == "sleep" for line in timing_lines(run_directory, "1"))
+    counters = counter_values(run_directory, "1")
+    @test counters["other_seconds"] > 0
+    @test counters["sleep_seconds"] > 0
+
+    # The compile clock counts once a parallel run turned compile timing on.
+    NestedTests.reset_runner_state!()
+    push!(NestedTests.COMPILE_STARTS_NS, 0)
+    NestedTests.charge_compile("x")
+    @test NestedTests.PATH_COMPILE_SECONDS["x"] > 0
+    @test NestedTests.COMPILE_STARTS_NS[end] > 0
+    empty!(NestedTests.COMPILE_STARTS_NS)
 
     test_prefixes(String[])
     return nothing
 end
 
-timing_tests()
-
-# The measurements of a segment, as a tuple to compare.
-function segment_times(
-    segments::Dict{String, NestedTests.SegmentTimes},
-    path::String,
-)::Tuple{Float64, Int, Float64, Int}
-    segment = segments[path]
-    return (segment.cold_seconds, segment.cold_count, segment.hot_seconds, segment.hot_count)
-end
-
-# Writes an older run, with the timing lines of each of its runners.
-function write_older_run(run_directory::String, runners_lines::Vector{Vector{String}})::Nothing
-    write(joinpath(mkpath(run_directory), "prefixes"), "")
-    for (number, lines) in enumerate(runners_lines)
-        write(joinpath(mkpath(joinpath(run_directory, "runners", string(number))), "timings.tsv"), join(lines .* "\n"))
-    end
-    return nothing
-end
-
-function reading_tests()::Nothing
-    parent_directory = mktempdir()
-    write_older_run(
-        joinpath(parent_directory, "old"),
-        [["before\ttop/a\t1\t1.0\tcold", "self\ttop/a\t5.0\tcold", "before\ttop/z\t4\t2.0\tcold"]],
-    )
-    sleep(0.1)
-    write_older_run(
-        joinpath(parent_directory, "new"),
-        [
-            ["start\t1.0\t2.0", "before\ttop/a\t1\t3.0\tcold", "before\ttop/a\t1\t1.0\thot"],
-            ["before\ttop/a\t1\t2.0\tcold", "after\ttop\t0.5\tcold", "exit\t3.0\tpassed"],
-        ],
-    )
-    mkdir(joinpath(parent_directory, "not_a_run"))
-    write(joinpath(parent_directory, ".gitignore"), "*\n")
-
-    run_directory = joinpath(parent_directory, "current")
-    test_prefixes(["-r", run_directory])
-    NestedTests.load_prior_timings!()
-    prior = NestedTests.PRIOR_TIMINGS
-    @test segment_times(prior.befores, "top/a") == (5.0, 2, 1.0, 1)
-    @test segment_times(prior.befores, "top/z") == (2.0, 1, 0.0, 0)
-    @test segment_times(prior.selfs, "top/a") == (5.0, 1, 0.0, 0)
-    @test segment_times(prior.afters, "top") == (0.5, 1, 0.0, 0)
-    @test prior.positions == Dict("top/a" => 1, "top/z" => 4)
-
-    current = NestedTests.RUN_TIMINGS
-    for segments in (current.befores, current.afters, current.selfs)
-        empty!(segments)
-    end
-    empty!(current.positions)
-    empty!(NestedTests.TIMING_OFFSETS)
-
-    timings_path = joinpath(mkpath(joinpath(run_directory, "runners", "2")), "timings.tsv")
-    write(timings_path, "before\ttop/b\t2\t1.5\tcold\nself\ttop/b\t0.2")
-    NestedTests.refresh_run_timings!()
-    @test segment_times(current.befores, "top/b") == (1.5, 1, 0.0, 0)
-    @test isempty(current.selfs)
-
-    open(timings_path, "a") do io
-        return print(io, "\tcold\n")
-    end
-    NestedTests.refresh_run_timings!()
-    @test segment_times(current.befores, "top/b") == (1.5, 1, 0.0, 0)
-    @test segment_times(current.selfs, "top/b") == (0.2, 1, 0.0, 0)
-    @test current.positions == Dict("top/b" => 2)
-
-    @test_throws "NestedTests: malformed timing line" NestedTests.add_timing_line!(current, "before\tx\t1\t2.0")
-    @test_throws "NestedTests: malformed timing line" NestedTests.add_timing_line!(current, "self\tx\t1.0\twarm")
-
-    test_prefixes(String[])
-    return nothing
-end
-
-reading_tests()
-
-function register_choice_tree()::Nothing
-    nested_test("x") do
-        for child in ("a", "b")
-            nested_test(child) do
-                push!(ran_names, test_name())
-                return nothing
-            end
-        end
-        return nothing
-    end
-    nested_test("y") do
-        push!(ran_names, test_name())
-        return nothing
-    end
-    return nothing
-end
-
-# Runs one runner on the choice tree, after an older run with the given timing lines. Another runner already ran
-# `x/a`. So the candidates are the root (its next free child is `y`) and `x` (the prior names `x/b`). Returns the
-# pass lines.
-function run_choice(prior_lines::Vector{String})::Vector{Vector{String}}
-    parent_directory = mktempdir()
-    write_older_run(joinpath(parent_directory, "old"), [prior_lines])
-    run_directory = joinpath(parent_directory, "current")
-    test_prefixes(["-r", run_directory])
-    mkpath(joinpath(run_directory, "claims", "x", "a"))
-    touch(joinpath(run_directory, "claims", "x", "a", ".success"))
-    empty!(ran_names)
-    register_choice_tree()
-    run_nested_tests()
-    test_prefixes(String[])
-    return [line for line in timing_lines(run_directory, "1") if line[1] == "pass"]
-end
-
-function choice_tests()::Nothing
-    # The prior also names a top test `gone`, which the run doesn't register, so it's never expected.
-    befores = [
-        "before\tx\t1\t1.0\tcold",
-        "before\ty\t2\t1.0\tcold",
-        "before\tx/b\t2\t0.5\tcold",
-        "before\tgone\t3\t1.0\tcold",
-    ]
-
-    # The root costs the `before` of `x` and `y`, 2 seconds. `x` costs its own `before`, then the `before` of `x/a`
-    # and `x/b`: 11.5 seconds.
-    passes = run_choice(vcat(befores, ["before\tx/a\t1\t10.0\tcold"]))
-    @test ran_names == ["y", "x/b"]
-    @test passes[1][[5, 6, 7, 8]] == ["", "likely", "2.000000", "0.000000"]
-
-    # Now `x` costs 1.6 seconds, less than the root.
-    passes = run_choice(vcat(befores, ["before\tx/a\t1\t0.1\tcold"]))
-    @test ran_names == ["x/b", "y"]
-    @test passes[1][[5, 6, 7, 8]] == ["x", "likely", "1.600000", "0.000000"]
-
-    # A long leaf `y` lowers the root's score to 2 - 5 = -3, so it starts first.
-    passes = run_choice(vcat(befores, ["before\tx/a\t1\t0.1\tcold", "self\ty\t5.0\tcold"]))
-    @test ran_names == ["y", "x/b"]
-    @test passes[1][[5, 6, 7, 8]] == ["", "likely", "2.000000", "5.000000"]
-
-    return nothing
-end
-
-choice_tests()
+counters_tests()
 
 # Writes a lock file of a runner that took its lock and died.
 function write_dead_runner(runner_directory::String)::Nothing
@@ -691,7 +660,7 @@ function dead_runner_tests()::Nothing
     @test_throws "The run was aborted: the runner 7 died" run_nested_tests()
     @test ran_names == ["top/b", "top/c"]
     @test readchomp(joinpath(run_directory, "abort")) == "the runner 7 died"
-    @test timing_lines(run_directory, "1")[end][[1, 3]] == ["exit", "aborted"]
+    @test fixed_results(run_directory, "1")[1] == "status\taborted"
 
     run_directory = prepared_run(String[])
     write(joinpath(run_directory, "abort"), "another reason\n")
@@ -704,7 +673,7 @@ function dead_runner_tests()::Nothing
         nested_test("a") do
             @test true == false
         end
-        nested_test("b") do  # untested
+        nested_test("b") do
             push!(ran_names, test_name())
             return nothing
         end
@@ -732,15 +701,18 @@ end
 
 dead_runner_tests()
 
-# Writes an older run with prefixes and end markers, as `"path" => ".marker"` pairs.
-function write_claimed_run(
-    run_directory::String,
-    prefixes::Vector{String},
-    markers::Vector{Pair{String, String}},
-)::Nothing
+# Writes an older run with prefixes and claims entries, with `/` for the tabs between names. A `.listed` entry is a
+# file, and the others are directories.
+function write_claimed_run(run_directory::String, prefixes::Vector{String}, entries::Vector{String})::Nothing
     write(joinpath(mkpath(run_directory), "prefixes"), join(prefixes .* "\n"))
-    for (path, marker) in markers
-        touch(joinpath(mkpath(joinpath(run_directory, "claims", path)), marker))
+    claims_directory = mkpath(joinpath(run_directory, "claims"))
+    for entry in entries
+        path = joinpath(claims_directory, replace(entry, '/' => '\t'))
+        if endswith(entry, ".listed")
+            write(path, "")
+        else
+            mkdir(path)
+        end
     end
     return nothing
 end
@@ -748,36 +720,44 @@ end
 function continue_tests()::Nothing
     base_directory = mktempdir()
     older_directory = joinpath(base_directory, "older")
-    write_claimed_run(
-        older_directory,
-        String[],
-        [
-            "top" => ".complete",
-            "top/a" => ".success",
-            "top/b" => ".fail",
-            "top/gone/leaf" => ".success",
-            "other/x" => ".success",
-        ],
-    )
+    older_entries = [
+        "top",
+        "top.listed",
+        "top.ended",
+        "top/a",
+        "top/a.ended",
+        "top/b",
+        "top/b.ended",
+        "top/b.failed",
+        "top/c",
+        "top/gone/leaf",
+        "top/gone/leaf.ended",
+        "other/x",
+        "other/x.ended",
+    ]
+    write_claimed_run(older_directory, String[], older_entries)
 
+    # Only the leaves that passed are copied: not the failed `top/b`, the unended `top/c`, or the listed `top`.
     run_directory = joinpath(base_directory, "continued")
     test_prefixes(["-r", run_directory, "-c", older_directory])
-    @test claimed_state(String[]) == (["other", "top"], "")
-    @test claimed_state(["top"]) == (["a", "gone"], "")
-    @test claimed_state(["top", "a"]) == (String[], ".success")
+    @test claimed_entries() ==
+          ["other/x", "other/x.ended", "top/a", "top/a.ended", "top/gone/leaf", "top/gone/leaf.ended"]
 
+    # The continued run passed, so it covers the older run, and deletes it.
     empty!(ran_names)
     register_tree()
     run_nested_tests()
     @test ran_names == ["top/b", "top/c"]
-    @test NestedTests.CLAIMED_CASES == Dict("top" => 2)
-    @test readdir(base_directory) == [".gitignore", "continued", "older"]
+    @test NestedTests.CLAIMED_CASES == Dict("top" => 3)
+    @test readdir(base_directory) == [".deleted", ".gitignore", "continued"]
+
+    write_claimed_run(older_directory, String[], older_entries)
 
     test_prefixes(["-r", joinpath(base_directory, "filtered"), "-c", older_directory, "top"])
-    @test claimed_state(String[]) == (["top"], "")
+    @test claimed_entries() == ["top/a", "top/a.ended", "top/gone/leaf", "top/gone/leaf.ended"]
 
     partial_directory = joinpath(base_directory, "partial")
-    write_claimed_run(partial_directory, ["top/a"], ["top/a" => ".success"])
+    write_claimed_run(partial_directory, ["top/a"], ["top/a", "top/a.ended"])
 
     expanded_directory = joinpath(base_directory, "expanded")
     arguments = ["-r", expanded_directory, "-c", partial_directory, "-e", "top/b", "top/a"]
@@ -826,21 +806,44 @@ function finish_tests()::Nothing
     run_directory = prepared_run(["top/a"]; ended = ["top/a"])
     other_directory = mkpath(joinpath(run_directory, "runners", "2"))
     write(joinpath(other_directory, "results"), "status\tpassed\ncases\ttop\t2\n")
-    write(joinpath(other_directory, "timings.tsv"), "exit\t1.0\tpassed\n")
     register_tree()
     printed = printed_by(run_nested_tests)
 
     runner_directory = joinpath(run_directory, "runners", "1")
     @test occursin(
-        "NestedTests runner 1: 2 claimed test cases, 0 failed; log: $(joinpath(runner_directory, "log"))\n",
+        "NestedTests runner 1: ran 3 test cases, 0 failed; log: $(joinpath(runner_directory, "log"))\n",
         printed,
     )
-    @test occursin("top/... : all 4 test cases passed\n", printed)
-    @test occursin("NestedTests run: all 4 test cases passed in ", printed)
+    @test occursin("top/... : all 5 test cases passed\n", printed)
+    @test occursin("NestedTests run: all 5 test cases passed in ", printed)
     @test ran_names == ["top/b", "top/c"]
-    @test read(joinpath(runner_directory, "results"), String) == "status\tpassed\ncases\ttop\t2\n"
+    @test fixed_results(run_directory, "1") == ["status\tpassed", "cases\ttop\t3"]
+
+    # The claims are deleted in the background, and nothing is left of them.
+    deleted_directory = joinpath(dirname(run_directory), ".deleted")
+    @test occursin(
+        "NestedTests: deleting $(run_directory)/claims in the background: moved it to $(deleted_directory)/run-claims-",
+        printed,
+    )
+    @test timedwait(() -> isempty(readdir(deleted_directory)), 10.0) == :ok
     @test occursin("Test top/b...", read(joinpath(runner_directory, "log"), String))
     @test read(joinpath(run_directory, "status"), String) == "passed\n"
+
+    # The creator waits for another runner that still runs, until that one writes its results.
+    run_directory = prepared_run(String[])
+    other_directory = mkpath(joinpath(run_directory, "runners", "2"))
+    other_results_path = joinpath(other_directory, "results")
+    script =
+        "using NestedTests; NestedTests.lock_runner_directory($(repr(other_directory))); sleep(3); " *
+        "write($(repr(other_results_path)), \"status\\tpassed\\n\")"
+    command = `$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) -e $(script)`
+    other_runner = run(pipeline(command; stdout = devnull, stderr = devnull); wait = false)
+    @test timedwait(() -> filesize(joinpath(other_directory, "lock")) > 0, 60.0) == :ok
+    register_tree()
+    run_nested_tests()
+    wait(other_runner)
+    @test ran_names == ["top/a", "top/b", "top/c"]
+    @test isfile(other_results_path)
 
     test_prefixes(String[])
     return nothing
@@ -850,16 +853,16 @@ finish_tests()
 
 function prune_tests()::Nothing
     parent_directory = mktempdir()
-    write_claimed_run(joinpath(parent_directory, "covered"), ["top/a"], ["top/a" => ".success"])
+    write_claimed_run(joinpath(parent_directory, "covered"), ["top/a"], ["top/a", "top/a.ended"])
     write(joinpath(parent_directory, "covered", "status"), "passed\n")
-    write_claimed_run(joinpath(parent_directory, "full"), String[], ["top/a" => ".fail"])
+    write_claimed_run(joinpath(parent_directory, "full"), String[], ["top/a", "top/a.ended", "top/a.failed"])
     write(joinpath(parent_directory, "full", "status"), "failed\n")
-    write_claimed_run(joinpath(parent_directory, "other"), ["other"], Pair{String, String}[])
-    write_claimed_run(joinpath(parent_directory, "going"), ["top/b"], Pair{String, String}[])
+    write_claimed_run(joinpath(parent_directory, "other"), ["other"], String[])
+    write_claimed_run(joinpath(parent_directory, "going"), ["top/b"], String[])
     touch(joinpath(mkpath(joinpath(parent_directory, "going", "runners", "1")), "lock"))
-    write_claimed_run(joinpath(parent_directory, "dead"), ["top/c"], Pair{String, String}[])
+    write_claimed_run(joinpath(parent_directory, "dead"), ["top/c"], String[])
     write_dead_runner(joinpath(parent_directory, "dead", "runners", "1"))
-    write_claimed_run(joinpath(parent_directory, "bare"), ["top/d"], Pair{String, String}[])
+    write_claimed_run(joinpath(parent_directory, "bare"), ["top/d"], String[])
     sleep(0.1)
 
     run_directory = joinpath(parent_directory, "current")
@@ -868,7 +871,7 @@ function prune_tests()::Nothing
     empty!(ran_names)
     register_tree()
     run_nested_tests()
-    @test readdir(parent_directory) == [".gitignore", "current", "full", "going", "other"]
+    @test readdir(parent_directory) == [".deleted", ".gitignore", "current", "full", "going", "other"]
     @test readdir(run_directory) == ["prefixes", "runners", "status"]
 
     write(joinpath(parent_directory, ".gitignore"), "kept\n")
@@ -882,7 +885,7 @@ function prune_tests()::Nothing
         println("Ignore the test failure:")
         run_nested_tests()
     end
-    @test readdir(parent_directory) == [".gitignore", "current", "failed", "full", "going", "other"]
+    @test readdir(parent_directory) == [".deleted", ".gitignore", "current", "failed", "full", "going", "other"]
     @test readdir(failed_directory) == ["claims", "prefixes", "runners", "status"]
 
     test_prefixes(String[])
@@ -891,30 +894,90 @@ end
 
 prune_tests()
 
+function local_claims_tests()::Nothing
+    base_directory = mktempdir()
+    claims_directory = mktempdir()
+    @test_throws "NestedTests: --claims requires --run" test_prefixes(["--claims", claims_directory])
+
+    # The claims are in a new directory under the given one, named after the run. A passed run deletes them, and its
+    # link to them.
+    passed_directory = joinpath(base_directory, "passed")
+    test_prefixes(["-r", passed_directory, "--claims", claims_directory * "/"])
+    claims_path = joinpath(passed_directory, "claims")
+    @test islink(claims_path)
+    local_claims_directory = readlink(claims_path)
+    @test dirname(local_claims_directory) == claims_directory
+    @test startswith(basename(local_claims_directory), "passed-")
+    empty!(ran_names)
+    register_tree()
+    printed = printed_by(run_nested_tests)
+    @test ran_names == ["top/a", "top/b", "top/c"]
+    @test occursin("NestedTests: deleting $(local_claims_directory) in the background", printed)
+    @test !ispath(claims_path)
+    deleted_directory = joinpath(claims_directory, ".deleted")
+    @test timedwait(() -> !ispath(local_claims_directory) && isempty(readdir(deleted_directory)), 10.0) == :ok
+
+    @test_throws "NestedTests: the continued run has no claims: $(passed_directory)" test_prefixes([
+        "-r",
+        joinpath(base_directory, "continued"),
+        "-c",
+        passed_directory,
+    ])
+
+    # A joiner gives the same --claims, or none.
+    joined_directory = joinpath(base_directory, "joined")
+    test_prefixes(["-r", joined_directory, "--claims", claims_directory])
+    @test_throws "keeps its claims under: $(claims_directory)" test_prefixes([
+        "-r",
+        joined_directory,
+        "--claims",
+        base_directory,
+    ])
+    test_prefixes(["-r", joined_directory, "--claims", claims_directory])
+    @test basename(NestedTests.RUNNER_DIRECTORY) == "2"
+    test_prefixes(["-r", joined_directory])
+    @test basename(NestedTests.RUNNER_DIRECTORY) == "3"
+
+    # A failed run keeps its claims, until a later run that covers it prunes it.
+    failed_directory = joinpath(base_directory, "failed")
+    test_prefixes(["-r", failed_directory, "--claims", claims_directory])
+    failed_claims_directory = readlink(joinpath(failed_directory, "claims"))
+    nested_test("top") do
+        @test true == false
+    end
+    @test_throws "top/... : 1 failed out of 1 test cases" begin
+        println("Ignore the test failure:")
+        run_nested_tests()
+    end
+    @test isdir(failed_claims_directory)
+    sleep(0.1)
+    test_prefixes(["-r", joinpath(base_directory, "later")])
+    empty!(ran_names)
+    register_tree()
+    run_nested_tests()
+    @test !ispath(failed_directory)
+    @test timedwait(() -> !ispath(failed_claims_directory), 10.0) == :ok
+
+    test_prefixes(String[])
+    return nothing
+end
+
+local_claims_tests()
+
 function status_tests()::Nothing
-    parent_directory = mktempdir()
-    write_older_run(
-        joinpath(parent_directory, "old"),
-        [[
-            "before\ttop\t1\t1.0\tcold",
-            "before\ttop/a\t1\t60.0\tcold",
-            "self\ttop/a\t120.0\tcold",
-            "before\ttop/b\t2\t1.0\tcold",
-            "self\ttop/b\t1.0\tcold",
-        ]],
-    )
-    run_directory = joinpath(parent_directory, "current")
-    test_prefixes(["-r", run_directory])
-    other_directory = mkpath(joinpath(run_directory, "runners", "2"))
-    write(joinpath(other_directory, "timings.tsv"), "pass\t1.0\t2.0\tclaim\t\tlikely\t0\t0\t0.1\ttop/a\tfail\n")
+    # `top/a` and `top/c` passed, `top/b` failed, and `top/d` is running. The listed `top` ended, but isn't a leaf.
+    # Runner 2 exited, and this runner is running.
+    run_directory =
+        prepared_run(["top", "top/a", "top/b", "top/c", "top/d"]; ended = ["top", "top/a", "top/b", "top/c"])
+    write("$(claim_of("top")).listed", "a\nb\nc\nd\n")
+    mkdir("$(claim_of("top/b")).failed")
+    write(joinpath(mkpath(joinpath(run_directory, "runners", "2")), "results"), "status\tpassed\n")
     progress_path = joinpath(run_directory, "progress")
 
-    # Each call prints to the terminal it captures, after reading the run's timings again.
+    # Each call prints to the terminal it captures.
     function printed_status(times::Int)::String
         return printed_by() do
             NestedTests.reset_runner_state!()
-            NestedTests.load_prior_timings!()
-            NestedTests.refresh_run_timings!()
             for _ in 1:times
                 NestedTests.print_status_if_due()
             end
@@ -922,19 +985,18 @@ function status_tests()::Nothing
         end
     end
 
-    # The prior estimates 2 leaves, and `top/a` failed. `top/b` is left: 2 seconds for 2 running runners.
     printed = printed_status(2)
-    @test count("Failed: top/a", printed) == 1
-    @test count(r"0 passed, 1 failed, 2 running, of ~2 estimated, \d+s elapsed, ETA 1s", printed) == 1
-    @test readlines(progress_path) == ["top/a"]
+    @test count("Failed: top/b", printed) == 1
+    @test count(r"2 passed, 1 failed, 1 running, \d+s elapsed", printed) == 1
+    @test readlines(progress_path) == ["top/b"]
 
     Base.setglobal!(NestedTests, :STATUS_INTERVAL_SECONDS, 0.0)
     mkdir(joinpath(run_directory, "progress.lock"))
     @test isempty(printed_status(1))
     rm(joinpath(run_directory, "progress.lock"))
     printed = printed_status(1)
-    @test !occursin("Failed: top/a", printed)
-    @test occursin("0 passed, 1 failed", printed)
+    @test !occursin("Failed: top/b", printed)
+    @test occursin("2 passed, 1 failed", printed)
     Base.setglobal!(NestedTests, :STATUS_INTERVAL_SECONDS, 10.0)
 
     test_prefixes(String[])
@@ -944,58 +1006,22 @@ end
 status_tests()
 
 function report_tests()::Nothing
-    run_directory = joinpath(mktempdir(), "run")
-    test_prefixes(["-r", run_directory])
-    write(
-        joinpath(run_directory, "runners", "1", "timings.tsv"),
-        join(
-            [
-                "start\t0.0\t1.0",
-                "before\tx\t1\t2.0\tcold",
-                "before\tx/a\t1\t1.0\tcold",
-                "self\tx/a\t5.0\tcold",
-                "pass\t0.0\t9.0\tclaim\t\tlikely\t3.0\t0\t2.5\tx/a\tsuccess",
-                "before\tx\t1\t1.0\thot",
-                "before\tx/a\t1\t0.5\thot",
-                "before\tx/b\t2\t0.5\tcold",
-                "self\tx/b\t3.0\tcold",
-                "pass\t9.0\t14.5\tclaim\tx\tunlikely\t2.0\t0\t2.0\tx/b\tsuccess",
-                "before\tx\t1\t1.0\thot",
-                "before\tx/a\t1\t0.5\thot",
-                "before\tx/b\t2\t0.5\thot",
-                "after\tx\t1.0\tcold",
-                "pass\t14.5\t17.5\tfruitless\tx\tunlikely\t2.0\t0\t\tx\tcomplete",
-                "sleep\t17.5\t18.5",
-                "exit\t19.0\tpassed",
-            ] .* "\n",
-        ),
-    )
-    write(
-        joinpath(mkpath(joinpath(run_directory, "runners", "2")), "timings.tsv"),
-        join(
-            [
-                "start\t0.0\t1.0",
-                "before\tx\t1\t2.0\tcold",
-                "before\tx/a\t1\t1.0\tcold",
-                "before\tx/b\t2\t0.5\tcold",
-                "after\tx\t1.0\tcold",
-                "pass\t14.0\t18.5\tfruitless\tx\tunlikely\t1.0\t0\t\tx\tcomplete",
-                "exit\t19.0\tpassed",
-            ] .* "\n",
-        ),
-    )
+    # Runner 3 has no counters, as if its results were written by hand, so it adds no time.
+    runners_counters = [
+        NestedTests.RunnerCounters(50.0, 20.0, 10.0, 4.0, 5.0, 100.0, 170.0),
+        NestedTests.RunnerCounters(40.0, 15.0, 6.0, 2.0, 2.0, 101.0, 168.0),
+        NestedTests.RunnerCounters(),
+    ]
+    longest_compile_seconds = Dict("" => 1.0, "x" => 10.0, "x/a" => 6.0)
 
-    # Runner 2's end-proof pass of `x` ends after runner 1's, so it's waste. The hot means are 1.0 for `x` and 0.5 for
-    # `x/a` and `x/b`; `after` of `x` was never hot, so it has no warmup. The serial estimate counts the warmup of `x`
-    # (1.0) and `x/a` (0.5) once, though both runners paid it.
-    @test NestedTests.report_lines(5, 20.0) == [
-        "NestedTests report: 2 runners, 5 cases, 20.0s wall",
+    # The test cases take 30 + 25 seconds, and the setup that ran no case 6 + 4. The compile is 41 seconds, 17 of them
+    # once. The overhead is 70 - 65 + 67 - 48 seconds. The serial estimate is 55 + 17 seconds, against 90 seconds wall.
+    @test NestedTests.report_lines(runners_counters, longest_compile_seconds, 5, 190.0) == [
+        "NestedTests report: 3 runners, 5 cases, 1m30s wall",
         "  summed over the runners' wall clocks:",
-        "  work 16.0s: setup 8.0s (warmup 1.5s, hot 6.5s), tests 8.0s",
-        "  waste 7.0s: setup 4.5s (warmup 1.5s, hot 3.0s), overhead 1.5s, sleeps 1.0s",
-        "  tail: 1.0s, last x",
-        "  setup actual/predicted: median 0.92 over 2 passes",
-        "  speedup 0.8x over an estimated serial 16.0s (40% of the ideal 2x)",
+        "  work 1m12s: test cases 55.0s, compile once 17.0s",
+        "  waste 1m05s: repeated compile 24.0s, setup that ran no case 10.0s, sleeps 7.0s, overhead 24.0s",
+        "  speedup 0.8x over an estimated serial 1m12s (27% of the ideal 3x)",
     ]
     @test NestedTests.report_duration(125.0) == "2m05s"
     @test NestedTests.report_duration(479.6) == "8m00s"
@@ -1038,8 +1064,11 @@ function random_tests()::Nothing
         if arguments == ["random/b"]
             # The filtered leaf `a` ends the first pass without drawing.
             @test random_values == [first_draw, first_draw, second_draw, first_draw]
-        else
+        elseif isempty(arguments)
             @test random_values == [first_draw, second_draw, first_draw, second_draw, first_draw]
+        else
+            # The first pass only lists the leaves, and the last leaf's pass ends `random`.
+            @test random_values == [first_draw, first_draw, second_draw, first_draw, second_draw]
         end
     end
 
@@ -1072,7 +1101,7 @@ function edge_case_tests()::Nothing
             return nothing
         end
         nested_test("same") do
-            return nothing  # untested
+            return nothing
         end
     end
     @test_throws "two sibling tests have the same name: siblings/same" run_nested_tests()
@@ -1088,13 +1117,11 @@ function edge_case_tests()::Nothing
         run_nested_tests()
     end
 
-    # A runner that lost the race for the last top test ends the root in a fruitless pass.
+    # A claim no longer blocks once its node is listed, as it does once its node ended.
     prepared_run(["top"])
-    register_tree()
-    NestedTests.reset_runner_state!()
-    NestedTests.run_pass(NestedTests.Candidate(String[], true), 0.0, 0.0)
-    @test claimed_state(String[]) == (["top"], ".complete")
-    empty!(NestedTests.REGISTERED_TESTS)
+    @test !NestedTests.is_freed(claim_of("top"))
+    write("$(claim_of("top")).listed", "a\n")
+    @test NestedTests.is_freed(claim_of("top"))
 
     test_prefixes(String[])
     return nothing
@@ -1163,7 +1190,7 @@ nested_test("runners") do
 
     cases = 0
     for (_, output) in results
-        found = match(r"NestedTests runner \d+: (\d+) claimed test cases, 0 failed", output)
+        found = match(r"NestedTests runner \d+: ran (\d+) test cases, 0 failed", output)
         @test found !== nothing
         if found !== nothing
             cases += parse(Int, found[1])
@@ -1177,27 +1204,6 @@ nested_test("runners") do
     @test read(joinpath(run_directory, "status"), String) == "passed\n"
 
     @test !ispath(joinpath(run_directory, "claims"))
-    ended_paths = Set{String}()
-    for runner in ("1", "2", "3")
-        for line in timing_lines(run_directory, runner)
-            if line[1] == "pass"
-                @test line[11] in ("success", "complete")
-                push!(ended_paths, line[10])
-            end
-        end
-    end
-    # A runner that lost the race for the last top test ends the root in a fruitless pass.
-    delete!(ended_paths, "")
-    @test ended_paths == Set(
-        vcat(
-            ["$(top)" for top in ("x", "y", "z")],
-            ["$(top)/$(middle)" for top in ("x", "y", "z") for middle in ("1", "2", "3")],
-            [
-                "$(top)/$(middle)/$(leaf)" for top in ("x", "y", "z") for middle in ("1", "2", "3") for
-                leaf in ("p", "q", "r")
-            ],
-        ),
-    )
 end
 
 # Runs a script in a fresh Julia process, and returns whether it succeeded, and its output.

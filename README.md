@@ -56,8 +56,9 @@ You can also restrict the set of test cases that will be executed by specifying 
 
 ## Test names
 
-A test name can't be empty, start with `.`, or contain `/`, a tab or a newline. Two sibling tests can't have the same
-name. This holds in every run, so a test can't pass in a serial run and then fail in a parallel one.
+A test name can't be empty, start with `.`, or contain `/`, a tab or a newline. The names of a test and its parents,
+joined by tabs, can't be longer than 200 bytes. Two sibling tests can't have the same name. This holds in every run,
+so a test can't pass in a serial run and then fail in a parallel one.
 
 ## Random values
 
@@ -77,13 +78,22 @@ together:
     prefixes, the run has the older run's prefixes.
   - `-e` or `--expand`, with `--continue`, grows the older run: it covers the union of its prefixes and the given ones,
     or all the tests if none are given.
+  - `-s <fraction>` or `--spread <fraction>` sets where the process starts in each list of sibling tests, as a fraction
+    of the list from 0 up to 1. Give process `k` of `n` the fraction `(k - 1) / n`, so the processes start on
+    different tests.
+  - `--claims <dir>` keeps the run's claims in a new directory under `<dir>`. The claims take most of a run's file
+    operations, so when all the processes run on one machine, a `<dir>` on its local disk makes the run faster than a
+    run directory on a network file system. A later `--continue` of the run works only while that directory exists.
   - `--` ends the flags, so a prefix may start with `-`.
+
+The processes walk the tests in order. The first process to reach a test with nested tests runs its code once to list
+them, then the processes share them. If that code fails, the nested tests don't run, and the count of test cases of
+its top-level test is shown as `?`.
 
 Each process writes its test output to a log in the run directory, and prints one line with its counts. One of them
 prints a status line every 10 seconds. The process that created the run waits for the others, prints one line per
 top-level test and the logs of the processes that didn't pass, and fails if the run did. It also prints a report of
-the time spent, and the speedup over an estimated serial run. Later runs use the timings of earlier ones to decide
-which tests to run first.
+the time spent, and the speedup over an estimated serial run.
 
 Parallel runs need `flock`, so they work on Linux and macOS. Serial runs work everywhere.
 
