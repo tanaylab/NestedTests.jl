@@ -428,10 +428,11 @@ function register_tree()::Nothing
     return nothing
 end
 
-# The lines of a runner's results, without the counters and compile times, which vary from run to run.
+# The lines of a runner's results, without the counters, the compiles and the trace, which vary from run to run.
 function fixed_results(run_directory::String, runner::String)::Vector{String}
     lines = readlines(joinpath(run_directory, "runners", runner, "results"))
-    return [line for line in lines if !startswith(line, "counter\t") && !startswith(line, "compile\t")]
+    varying_kinds = ("counter", "compile", "trace", "pass", "window")
+    return [line for line in lines if !any(kind -> startswith(line, "$(kind)\t"), varying_kinds)]
 end
 
 # The claim of a node, given its path.
@@ -617,17 +618,108 @@ function counters_tests()::Nothing
     @test counters["other_seconds"] > 0
     @test counters["sleep_seconds"] > 0
 
-    # The compile clock counts once a parallel run turned compile timing on.
-    NestedTests.reset_runner_state!()
-    push!(NestedTests.COMPILE_STARTS_NS, 0)
-    NestedTests.charge_compile("x")
-    @test NestedTests.PATH_COMPILE_SECONDS["x"] > 0
-    @test NestedTests.COMPILE_STARTS_NS[end] > 0
-    empty!(NestedTests.COMPILE_STARTS_NS)
+    # The tests don't run with --trace-compile, so a runner here has no trace.
+    @test isempty(NestedTests.timed_trace_path())
 
     test_prefixes(String[])
     return nothing
 end
+
+# A pass of a runner's trace, as a test writes it: the node it reached, its static compiles, and its other compiles.
+struct WrittenPass
+    node_path::String
+    static_lines::Vector{String}
+    dynamic_lines::Vector{String}
+end
+
+# Writes a runner's trace, from compiles before its first pass, and its passes. Returns the trace as its results
+# describe it.
+function written_trace(before::Vector{String}, passes::Vector{WrittenPass})::NestedTests.RunnerTrace
+    path, io = mktemp()
+    print(io, join(before .* "\n"))
+    trace = NestedTests.RunnerTrace(path, position(io))
+    for pass in passes
+        if !isempty(pass.static_lines)
+            window_start = position(io)
+            print(io, join(pass.static_lines .* "\n"))
+            push!(trace.static_windows, (window_start, position(io)))
+        end
+        print(io, join(pass.dynamic_lines .* "\n"))
+        push!(trace.pass_ends, position(io))
+        push!(trace.is_claim_passes, true)
+        push!(trace.pass_node_paths, pass.node_path)
+    end
+    print(io, "#=    7.0 ms =# precompile(Tuple{typeof(after)})\n")
+    close(io)
+    return trace
+end
+
+# In each trace, the static compiles, and those before the first pass and after the last one, don't count. Of the rest,
+# a signature counts once, whatever threads waited on it, and a recompile counts once per pass.
+function traces_tests()::Nothing
+    first_runner_trace = written_trace(
+        ["#=    1.0 ms =# precompile(Tuple{typeof(loading)})"],
+        [
+            WrittenPass(
+                "top/a",
+                ["#=   50.0 ms =# precompile(Tuple{typeof(closure)})"],
+                [
+                    "#=   10.0 ms =# precompile(Tuple{typeof(f), Int64})",
+                    "#=   11.0 ms =# precompile(Tuple{typeof(f), Int64})",
+                ],
+            ),
+            WrittenPass(
+                "top",
+                String[],
+                [
+                    "#=    5.0 ms =# precompile(Tuple{typeof(g)}) # recompile",
+                    "#=    5.0 ms =# precompile(Tuple{typeof(g)}) # recompile",
+                    "not a compile",
+                ],
+            ),
+            WrittenPass(
+                "top/b",
+                String[],
+                [
+                    "#=    5.0 ms =# precompile(Tuple{typeof(g)}) # recompile",
+                    "#=    2.0 ms =# precompile(Tuple{typeof(h)})",
+                ],
+            ),
+        ],
+    )
+    second_runner_trace = written_trace(
+        String[],
+        [WrittenPass("top/c", String[], ["#=   12.0 ms =# precompile(Tuple{typeof(f), Int64})"])],
+    )
+    # A runner that ran no pass adds nothing.
+    idle_runner_trace = written_trace(["#=    3.0 ms =# precompile(Tuple{typeof(loading)})"], WrittenPass[])
+    compiles = NestedTests.merge_dynamic_compiles([first_runner_trace, idle_runner_trace, second_runner_trace])
+    @test sort!(collect(keys(compiles))) ==
+          ["precompile(Tuple{typeof(f), Int64})", "precompile(Tuple{typeof(g)})", "precompile(Tuple{typeof(h)})"]
+    f_compile = compiles["precompile(Tuple{typeof(f), Int64})"]
+    @test (f_compile.longest_seconds, f_compile.runners, f_compile.node_path) == (0.012, 2, "top/c")
+    @test isapprox(f_compile.total_seconds, 0.022)
+    g_compile = compiles["precompile(Tuple{typeof(g)})"]
+    @test (g_compile.longest_seconds, g_compile.runners, g_compile.node_path) == (0.0, 0, "")
+    @test isapprox(g_compile.total_seconds, 0.010)
+    h_compile = compiles["precompile(Tuple{typeof(h)})"]
+    @test (h_compile.longest_seconds, h_compile.total_seconds, h_compile.runners, h_compile.node_path) ==
+          (0.002, 0.002, 1, "top/b")
+
+    # The costliest signature first.
+    Base.setglobal!(NestedTests, :RUN_DIRECTORY, mktempdir())
+    NestedTests.write_dynamic_compiles(compiles)
+    @test readlines(joinpath(NestedTests.RUN_DIRECTORY, "compiles.tsv")) == [
+        "once_seconds\trepeated_seconds\trunners\tnode\tsignature",
+        "0.012000\t0.010000\t2\ttop/c\tprecompile(Tuple{typeof(f), Int64})",
+        "0.000000\t0.010000\t0\t\tprecompile(Tuple{typeof(g)})",
+        "0.002000\t0.000000\t1\ttop/b\tprecompile(Tuple{typeof(h)})",
+    ]
+    Base.setglobal!(NestedTests, :RUN_DIRECTORY, "")
+    return nothing
+end
+
+traces_tests()
 
 counters_tests()
 
@@ -1012,17 +1104,27 @@ function report_tests()::Nothing
         NestedTests.RunnerCounters(40.0, 15.0, 6.0, 2.0, 2.0, 101.0, 168.0),
         NestedTests.RunnerCounters(),
     ]
-    longest_compile_seconds = Dict("" => 1.0, "x" => 10.0, "x/a" => 6.0)
+    dynamic_compiles = Dict(
+        "precompile(Tuple{typeof(f)})" => NestedTests.DynamicCompile(3.0, 5.0, 2, "top"),
+        "precompile(Tuple{typeof(g)})" => NestedTests.DynamicCompile(1.0, 1.0, 1, "top/a"),
+    )
 
-    # The test cases take 30 + 25 seconds, and the setup that ran no case 6 + 4. The compile is 41 seconds, 17 of them
-    # once. The overhead is 70 - 65 + 67 - 48 seconds. The serial estimate is 55 + 17 seconds, against 90 seconds wall.
-    @test NestedTests.report_lines(runners_counters, longest_compile_seconds, 5, 190.0) == [
+    # The test cases take 30 + 25 seconds, and the setup that ran no case 6 + 4. The static compile is 41 seconds, 17 of
+    # them once. The overhead is 70 - 65 + 67 - 48 seconds, and 1 more of the creator reading the results and the
+    # traces. The serial estimate is 55 + 17 seconds, against 90 seconds wall.
+    @test NestedTests.report_lines(runners_counters, 17.0, dynamic_compiles, 1.0, 5, 190.0) == [
         "NestedTests report: 3 runners, 5 cases, 1m30s wall",
         "  summed over the runners' wall clocks:",
         "  work 1m12s: test cases 55.0s, compile once 17.0s",
-        "  waste 1m05s: repeated compile 24.0s, setup that ran no case 10.0s, sleeps 7.0s, overhead 24.0s",
+        "  waste 1m06s: repeated compile 24.0s, setup that ran no case 10.0s, sleeps 7.0s, overhead 25.0s",
+        "  compile while the tests ran, summed over threads: once 4.0s, repeated 2.0s (see compiles.tsv)",
         "  speedup 0.8x over an estimated serial 1m12s (27% of the ideal 3x)",
     ]
+
+    # Without traces, only the compile while the tests ran is unknown.
+    @test NestedTests.report_lines(runners_counters, 17.0, nothing, 1.0, 5, 190.0)[5] ==
+          "  compile while the tests ran: not traced; run the runners with " *
+          "--trace-compile=<file> --trace-compile-timing (Julia 1.12 or later)"
     @test NestedTests.report_duration(125.0) == "2m05s"
     @test NestedTests.report_duration(479.6) == "8m00s"
     @test NestedTests.report_duration(59.96) == "1m00s"
@@ -1129,15 +1231,20 @@ end
 
 edge_case_tests()
 
-# Starts several runners of one run in child processes, and returns whether each succeeded, and its output.
-function run_runners(script::String, count::Int)::Vector{Tuple{Bool, String}}
+# Starts several runners of one run in child processes, and returns whether each succeeded, and its output. On Julia
+# 1.12 and later, each runner traces its compiles into a file in the directory.
+function run_runners(script::String, count::Int, trace_directory::String)::Vector{Tuple{Bool, String}}
     script_path, script_io = mktemp()
     write(script_io, script)
     close(script_io)
-    command = `$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) $(script_path)`
     outputs = [IOBuffer() for _ in 1:count]
-    processes =
-        [run(pipeline(ignorestatus(command); stdout = output, stderr = output); wait = false) for output in outputs]
+    processes = map(enumerate(outputs)) do (index, output)
+        # Julia 1.10 has no --trace-compile-timing, so its runners aren't traced.
+        trace_path = joinpath(trace_directory, "trace.$(index).jl")
+        flags = VERSION >= v"1.12" ? `--trace-compile=$(trace_path) --trace-compile-timing` : ``
+        command = `$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) $(flags) $(script_path)`
+        return run(pipeline(ignorestatus(command); stdout = output, stderr = output); wait = false)
+    end
     for process in processes
         wait(process)
     end
@@ -1169,7 +1276,7 @@ nested_test("runners") do
         end
         run_nested_tests()
         """
-    results = run_runners(script, 3)
+    results = run_runners(script, 3, base_directory)
     for (is_success, output) in results
         @test is_success
         if !is_success
@@ -1201,6 +1308,14 @@ nested_test("runners") do
     @test count(result -> occursin("NestedTests run: all 39 test cases passed", result[2]), results) == 1
     @test count(result -> occursin("x/... : all 13 test cases passed", result[2]), results) == 1
     @test count(result -> occursin("NestedTests report: 3 runners, 39 cases, ", result[2]), results) == 1
+    is_traced = VERSION >= v"1.12"
+    dynamic_line = if is_traced
+        "  compile while the tests ran, summed over threads: "
+    else
+        "  compile while the tests ran: not traced"
+    end
+    @test count(result -> occursin(dynamic_line, result[2]), results) == 1
+    @test isfile(joinpath(run_directory, "compiles.tsv")) == is_traced
     @test read(joinpath(run_directory, "status"), String) == "passed\n"
 
     @test !ispath(joinpath(run_directory, "claims"))

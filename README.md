@@ -93,7 +93,10 @@ its top-level test is shown as `?`.
 Each process writes its test output to a log in the run directory, and prints one line with its counts. One of them
 prints a status line every 10 seconds. The process that created the run waits for the others, prints one line per
 top-level test and the logs of the processes that didn't pass, and fails if the run did. It also prints a report of
-the time spent, and the speedup over an estimated serial run.
+the time spent, and the speedup over an estimated serial run. Each process compiles a test's code just before running
+it, so the report tells compiling from testing. The compiles while a test's code runs are reported only when the
+processes run with `--trace-compile=<file> --trace-compile-timing`, each with its own file (Julia 1.12 or later). The
+run directory's `compiles.tsv` then lists them, the costliest first, with the test that compiled each.
 
 Parallel runs need `flock`, so they work on Linux and macOS. Serial runs work everywhere.
 

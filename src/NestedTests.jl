@@ -615,20 +615,13 @@ const FAILED_PATHS = String[]
 # The paths of the parents this runner failed while listing their children, so their children didn't run.
 const UNRAN_PATHS = String[]
 
-# For each node the current pass entered, the compile clock when its current stretch of own code started. A node's own
-# code is what runs between its child calls.
-const COMPILE_STARTS_NS = UInt64[]
-
-# The compile time of the own code of each node in this runner, by its path. The root's path is empty.
-const PATH_COMPILE_SECONDS = Dict{String, Float64}()
-
-# When the current pass started, by the wall clock and the compile clock, and whether it claimed a node.
+# When the current pass started, and whether it claimed a node.
 PASS_START_TIME::Float64 = 0.0
-PASS_START_COMPILE_NS::UInt64 = 0
 IS_CLAIM_PASS::Bool = false
 
 # What a runner counts, for the final report: the time of the passes that claimed a node and of the other passes, the
-# compile time within each, the sleeps, and when its first pass started and its last one ended.
+# static compile within each, the sleeps, and when its first pass started and its last one ended. The static compile
+# is the wall time of compiling each test's code just before calling it.
 mutable struct RunnerCounters
     claim_seconds::Float64
     claim_compile_seconds::Float64
@@ -644,19 +637,138 @@ RunnerCounters() = RunnerCounters(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 # This runner's counters.
 COUNTERS::RunnerCounters = RunnerCounters()
 
-# The compile clock, in nanoseconds. It counts only while `Base.cumulative_compile_timing` is on.
-function compile_clock_ns()::UInt64
-    return Base.cumulative_compile_time_ns()[1]
+# The static compile of the current pass, and the path of the deepest node it entered.
+PASS_COMPILE_SECONDS::Float64 = 0.0
+PASS_NODE_PATH::String = ""
+
+# The static compile of each node in this runner, by its path. A runner compiles a node's code the first time it
+# enters it.
+const NODE_COMPILE_SECONDS = Dict{String, Float64}()
+
+# The compile trace of this runner's process, if it runs with `--trace-compile` to a file and with
+# `--trace-compile-timing`, or empty. Each line of the trace is a compile, with its milliseconds and its signature.
+TRACE_PATH::String = ""
+
+# The size of the trace when this runner's first pass started. For each pass, the size when it ended, whether it claimed
+# a node, and the path of the deepest node it entered. And the sizes before and after each static compile that wrote to
+# the trace. A line inside such a window is static, and any other line is a compile while a test's code ran.
+TRACE_START::Int = 0
+const PASS_TRACE_ENDS = Int[]
+const IS_CLAIM_PASSES = Bool[]
+const PASS_NODE_PATHS = String[]
+const STATIC_WINDOWS = Tuple{Int, Int}[]
+
+# The trace of a runner, as its results describe it. See `TRACE_START`.
+struct RunnerTrace
+    path::String
+    start::Int
+    pass_ends::Vector{Int}
+    is_claim_passes::Vector{Bool}
+    pass_node_paths::Vector{String}
+    static_windows::Vector{Tuple{Int, Int}}
+    function RunnerTrace(path::String, start::Int)
+        return new(path, start, Int[], Bool[], String[], Tuple{Int, Int}[])
+    end
 end
 
-# Charges the compile time since the current stretch of own code started to a node, and starts a new stretch.
-function charge_compile(path::String)::Nothing
-    now_ns = compile_clock_ns()
-    seconds = (now_ns - COMPILE_STARTS_NS[end]) / 1e9
-    if seconds > 0
-        PATH_COMPILE_SECONDS[path] = get(PATH_COMPILE_SECONDS, path, 0.0) + seconds
+# The compiles of one signature while the tests' code ran, over all the runners: its longest time in one runner, its
+# time in all of them, how many runners compiled it, and the node whose pass took the longest time.
+mutable struct DynamicCompile
+    longest_seconds::Float64
+    total_seconds::Float64
+    runners::Int
+    node_path::String
+end
+
+DynamicCompile() = DynamicCompile(0.0, 0.0, 0, "")
+
+# A line of a timed compile trace: its milliseconds, its signature, and whether it recompiled what was compiled before.
+const TRACE_LINE = r"^#=\s*([0-9.]+) ms =# (precompile\(.*\))( # recompile)?$"
+
+# The compile trace of this process, if it runs with `--trace-compile` to a file and with `--trace-compile-timing`,
+# otherwise empty. Julia 1.10 has no `--trace-compile-timing`, so its trace is never used.
+function timed_trace_path()::String
+    options = Base.JLOptions()
+    if options.trace_compile == C_NULL ||
+       !hasfield(Base.JLOptions, :trace_compile_timing) ||
+       options.trace_compile_timing == 0
+        return ""
     end
-    COMPILE_STARTS_NS[end] = now_ns
+    path = unsafe_string(options.trace_compile)
+    return path in ("stderr", "stdout") ? "" : path
+end
+
+# Reads the trace of each runner once, from its start to the end of its last pass, and gathers its dynamic compiles by
+# signature: the lines outside the static windows. A process writes a compile once for each thread that waited on it,
+# with about the same time. So in each trace, a signature counts once, at its first line, and a recompile counts once
+# per pass, as repeated compile.
+function merge_dynamic_compiles(runners_traces::Vector{RunnerTrace})::Dict{String, DynamicCompile}
+    compiles = Dict{String, DynamicCompile}()
+    for trace in runners_traces
+        if isempty(trace.pass_ends)
+            continue
+        end
+        text = open(trace.path) do io
+            seek(io, trace.start)
+            return String(read(io, trace.pass_ends[end] - trace.start))
+        end
+        seen_signatures = Set{String}()
+        recompiled_signatures = Set{Tuple{Int, String}}()
+        line_end = trace.start
+        pass_index = 1
+        window_index = 1
+        for line in eachsplit(text, '\n')
+            line_end += sizeof(line) + 1
+            while pass_index < length(trace.pass_ends) && line_end > trace.pass_ends[pass_index]
+                pass_index += 1
+            end
+            while window_index <= length(trace.static_windows) && line_end > trace.static_windows[window_index][2]
+                window_index += 1
+            end
+            if window_index <= length(trace.static_windows) && line_end > trace.static_windows[window_index][1]
+                continue
+            end
+            found = match(TRACE_LINE, line)
+            if found === nothing
+                continue
+            end
+            seconds = parse(Float64, found[1]::SubString{String}) / 1000
+            signature = String(found[2]::SubString{String})
+            compile = get!(DynamicCompile, compiles, signature)
+            if found[3] !== nothing
+                if (pass_index, signature) in recompiled_signatures
+                    continue
+                end
+                push!(recompiled_signatures, (pass_index, signature))
+            elseif signature in seen_signatures
+                continue
+            else
+                push!(seen_signatures, signature)
+                compile.runners += 1
+                if seconds > compile.longest_seconds
+                    compile.longest_seconds = seconds
+                    compile.node_path = trace.pass_node_paths[pass_index]
+                end
+            end
+            compile.total_seconds += seconds
+        end
+    end
+    return compiles
+end
+
+# Writes the dynamic compiles to `compiles.tsv` in the run directory, the costliest first: for each signature, its
+# longest time in one runner, its repeated time (the rest of its time in all of them), how many runners compiled it,
+# and the node whose pass took the longest time.
+function write_dynamic_compiles(compiles::Dict{String, DynamicCompile})::Nothing
+    open(joinpath(RUN_DIRECTORY, "compiles.tsv"), "w") do io
+        println(io, "once_seconds\trepeated_seconds\trunners\tnode\tsignature")
+        for (signature, compile) in sort!(collect(compiles); by = entry -> -entry.second.total_seconds)
+            once = @sprintf("%.6f", compile.longest_seconds)
+            repeated = @sprintf("%.6f", compile.total_seconds - compile.longest_seconds)
+            println(io, "$(once)\t$(repeated)\t$(compile.runners)\t$(compile.node_path)\t$(signature)")
+        end
+        return nothing
+    end
     return nothing
 end
 
@@ -870,7 +982,11 @@ function reset_runner_state!()::Nothing
     empty!(CLAIMED_CASES)
     empty!(FAILED_PATHS)
     empty!(UNRAN_PATHS)
-    empty!(PATH_COMPILE_SECONDS)
+    empty!(NODE_COMPILE_SECONDS)
+    empty!(PASS_TRACE_ENDS)
+    empty!(IS_CLAIM_PASSES)
+    empty!(PASS_NODE_PATHS)
+    empty!(STATIC_WINDOWS)
     COUNTERS = RunnerCounters()
     TERMINAL = stdout
     return nothing
@@ -882,7 +998,6 @@ function run_parallel_tests()::Nothing
     reset_runner_state!()
     start_time_ns = time_ns()
     CHILDREN_NAMES[""] = String[name for (name, _) in REGISTERED_TESTS]
-    Base.cumulative_compile_timing(true)
 
     runner_name = basename(RUNNER_DIRECTORY)
     log_path = joinpath(RUNNER_DIRECTORY, "log")
@@ -928,9 +1043,14 @@ end
 # Runs passes until all the tests ended, or the run is aborted. While other runners' claims block all the work, checks
 # them, the oldest first, and sleeps between the checks. Returns the runner's status: passed, failed or aborted.
 function run_passes()::String
+    global TRACE_PATH
+    global TRACE_START
+
     abort_path = joinpath(RUN_DIRECTORY, "abort")
     backoff_seconds = MIN_BACKOFF_SECONDS
     next_status_time = 0.0
+    TRACE_PATH = timed_trace_path()
+    TRACE_START = isempty(TRACE_PATH) ? 0 : filesize(TRACE_PATH)
     COUNTERS.start_time = time()
     while !isfile(abort_path)
         if time() >= next_status_time
@@ -979,8 +1099,9 @@ function run_passes()::String
 end
 
 # Writes this runner's results: its status, the cases it claimed per top-level test, the paths it failed, the failed
-# parents whose children didn't run, its counters, and the compile time of each node's own code. Writes a temporary
-# file, then renames it, so the results exist only once they are complete.
+# parents whose children didn't run, its counters, the static compile of each node, and if it was traced, its trace as
+# `TRACE_START` describes it. Writes a temporary file, then renames it, so the results exist only once they are
+# complete.
 function write_results(status::String)::Nothing
     results_path = joinpath(RUNNER_DIRECTORY, "results")
     temporary_path = "$(results_path).$(getpid())"
@@ -998,8 +1119,17 @@ function write_results(status::String)::Nothing
         for field in fieldnames(RunnerCounters)
             println(io, "counter\t$(field)\t$(@sprintf("%.6f", getfield(COUNTERS, field)))")
         end
-        for (path, seconds) in PATH_COMPILE_SECONDS
-            println(io, "compile\t$(path)\t$(@sprintf("%.6f", seconds))")
+        for (path, seconds) in NODE_COMPILE_SECONDS
+            println(io, "compile\t$(@sprintf("%.6f", seconds))\t$(path)")
+        end
+        if !isempty(TRACE_PATH)
+            println(io, "trace\t$(TRACE_START)\t$(TRACE_PATH)")
+            for (pass_end, is_claim_pass, node_path) in zip(PASS_TRACE_ENDS, IS_CLAIM_PASSES, PASS_NODE_PATHS)
+                println(io, "pass\t$(pass_end)\t$(is_claim_pass)\t$(node_path)")
+            end
+            for (window_start, window_end) in STATIC_WINDOWS
+                println(io, "window\t$(window_start)\t$(window_end)")
+            end
         end
         return nothing
     end
@@ -1036,12 +1166,16 @@ function finish_run(start_time_ns::UInt64)::Nothing
         sleep(0.5)
     end
 
+    # The time the creator spends reading the results and the traces is overhead.
+    reading_start_time = time()
     cases_per_top = Dict{String, Int}()
     failed_paths = Set{String}()
     unran_paths = Set{String}()
     failed_runners = copy(dead_runners)
     runners_counters = RunnerCounters[]
-    longest_compile_seconds = Dict{String, Float64}()
+    longest_node_compile_seconds = Dict{String, Float64}()
+    runners_traces = RunnerTrace[]
+    is_traced = true
     for runner in readdir(runners_directory)
         results_path = joinpath(runners_directory, runner, "results")
         if !isfile(results_path)
@@ -1049,8 +1183,9 @@ function finish_run(start_time_ns::UInt64)::Nothing
         end
         counters = RunnerCounters()
         push!(runners_counters, counters)
+        trace = nothing
         for line in readlines(results_path)
-            columns = split(line, '\t')
+            columns = split(line, '\t'; limit = 4)
             if columns[1] == "status" && columns[2] != "passed"
                 push!(failed_runners, runner)
             elseif columns[1] == "cases"
@@ -1062,11 +1197,31 @@ function finish_run(start_time_ns::UInt64)::Nothing
             elseif columns[1] == "counter"
                 setfield!(counters, Symbol(columns[2]), parse(Float64, columns[3]))
             elseif columns[1] == "compile"
-                path = String(columns[2])
-                longest_compile_seconds[path] = max(get(longest_compile_seconds, path, 0.0), parse(Float64, columns[3]))
+                path = String(columns[3])
+                seconds = parse(Float64, columns[2])
+                longest_node_compile_seconds[path] = max(get(longest_node_compile_seconds, path, 0.0), seconds)
+            elseif columns[1] == "trace"
+                trace = RunnerTrace(String(columns[3]), parse(Int, columns[2]))
+            elseif columns[1] == "pass" && trace !== nothing
+                push!(trace.pass_ends, parse(Int, columns[2]))
+                push!(trace.is_claim_passes, columns[3] == "true")
+                push!(trace.pass_node_paths, String(columns[4]))
+            elseif columns[1] == "window" && trace !== nothing
+                push!(trace.static_windows, (parse(Int, columns[2]), parse(Int, columns[3])))
             end
         end
+        if trace === nothing || !isfile(trace.path)
+            is_traced = false
+        else
+            push!(runners_traces, trace)
+        end
     end
+    static_once_seconds = sum(values(longest_node_compile_seconds); init = 0.0)
+    dynamic_compiles = is_traced ? merge_dynamic_compiles(runners_traces) : nothing
+    if dynamic_compiles !== nothing
+        write_dynamic_compiles(dynamic_compiles)
+    end
+    reading_seconds = time() - reading_start_time
 
     # A failed parent whose children didn't run hides an unknown number of test cases.
     print(TERMINAL, "\r", " "^STATUS_WIDTH, "\r")
@@ -1093,7 +1248,7 @@ function finish_run(start_time_ns::UInt64)::Nothing
     end
 
     cases = sum(values(cases_per_top); init = 0)
-    for line in report_lines(runners_counters, longest_compile_seconds, cases, time())
+    for line in report_lines(runners_counters, static_once_seconds, dynamic_compiles, reading_seconds, cases, time())
         println(line)
     end
 
@@ -1130,25 +1285,29 @@ function report_duration(seconds::Float64)::String
     return "$(minutes)m$(lpad(rest_seconds, 2, '0'))s"
 end
 
-# The lines of the final report, from the counters of the runners, and the longest compile time of each node's own
-# code over the runners. All the times but the wall time are summed over the runners. Work is what a serial run would
-# also spend: the passes that claimed a node, without their compile, and the compile of each node once. Waste is what
-# parallel adds: the rest of the compile, the other passes without their compile, the sleeps, and the overhead between
-# passes. A runner that first compiled shared code in one node's code charges it to that node, and another runner may
-# charge it to another node, so the estimated serial time leans high. The wall time starts at the first pass of the
-# first runner, after loading the tests.
+# The lines of the final report, from the counters of the runners, the static compile once (each node's longest over
+# the runners), the dynamic compiles from the traces (or `nothing` if some runner wasn't traced), and the time the
+# creator spent reading them. All the times but the wall time are summed over the runners. Work is what a serial run
+# would also spend: the passes that claimed a node, without their static compile, and each node's static compile once.
+# Waste is what parallel adds: the rest of the static compile, the other passes without their static compile, the
+# sleeps, and the overhead between passes and in reading. The dynamic compile happens while the tests' code runs, so it
+# is inside the passes' time. Its times are summed over threads, so it is shown on its own line. The wall time starts
+# at the first pass of the first runner, after loading the tests.
 function report_lines(
     runners_counters::Vector{RunnerCounters},
-    longest_compile_seconds::Dict{String, Float64},
+    static_once_seconds::Float64,
+    dynamic_compiles::Union{Dict{String, DynamicCompile}, Nothing},
+    reading_seconds::Float64,
     cases::Int,
     end_time::Float64,
 )::Vector{String}
-    claim_seconds = other_seconds = compile_seconds = sleep_seconds = overhead_seconds = 0.0
+    claim_seconds = other_seconds = static_seconds = sleep_seconds = 0.0
+    overhead_seconds = reading_seconds
     start_time = end_time
     for counters in runners_counters
         claim_seconds += counters.claim_seconds - counters.claim_compile_seconds
         other_seconds += counters.other_seconds - counters.other_compile_seconds
-        compile_seconds += counters.claim_compile_seconds + counters.other_compile_seconds
+        static_seconds += counters.claim_compile_seconds + counters.other_compile_seconds
         sleep_seconds += counters.sleep_seconds
         if counters.start_time > 0
             start_time = min(start_time, counters.start_time)
@@ -1157,21 +1316,32 @@ function report_lines(
         end
     end
 
-    once_compile_seconds = sum(values(longest_compile_seconds); init = 0.0)
-    repeated_compile_seconds = max(compile_seconds - once_compile_seconds, 0.0)
-    serial_seconds = claim_seconds + once_compile_seconds
-    waste_seconds = repeated_compile_seconds + other_seconds + sleep_seconds + overhead_seconds
+    static_repeated_seconds = max(static_seconds - static_once_seconds, 0.0)
+    serial_seconds = claim_seconds + static_once_seconds
+    waste_seconds = static_repeated_seconds + other_seconds + sleep_seconds + overhead_seconds
     wall_seconds = end_time - start_time
     speedup = wall_seconds > 0 ? serial_seconds / wall_seconds : 0.0
     runners = length(runners_counters)
+
+    dynamic_line = if dynamic_compiles === nothing
+        "  compile while the tests ran: not traced; run the runners with " *
+        "--trace-compile=<file> --trace-compile-timing (Julia 1.12 or later)"
+    else
+        dynamic_once_seconds = sum((compile.longest_seconds for compile in values(dynamic_compiles)); init = 0.0)
+        dynamic_seconds = sum((compile.total_seconds for compile in values(dynamic_compiles)); init = 0.0)
+        "  compile while the tests ran, summed over threads: once $(report_duration(dynamic_once_seconds)), " *
+        "repeated $(report_duration(dynamic_seconds - dynamic_once_seconds)) (see compiles.tsv)"
+    end
+
     return [
         "NestedTests report: $(runners) runners, $(cases) cases, $(report_duration(wall_seconds)) wall",
         "  summed over the runners' wall clocks:",
         "  work $(report_duration(serial_seconds)): test cases $(report_duration(claim_seconds)), " *
-        "compile once $(report_duration(once_compile_seconds))",
-        "  waste $(report_duration(waste_seconds)): repeated compile $(report_duration(repeated_compile_seconds)), " *
+        "compile once $(report_duration(static_once_seconds))",
+        "  waste $(report_duration(waste_seconds)): repeated compile $(report_duration(static_repeated_seconds)), " *
         "setup that ran no case $(report_duration(other_seconds)), sleeps $(report_duration(sleep_seconds)), " *
         "overhead $(report_duration(overhead_seconds))",
+        dynamic_line,
         "  speedup $(@sprintf("%.1f", speedup))x over an estimated serial $(report_duration(serial_seconds)) " *
         "($(round(Int, 100 * speedup / runners))% of the ideal $(runners)x)",
     ]
@@ -1270,21 +1440,22 @@ function run_pass()::Symbol
     global DEPTH
     global FULL_NAME
     global PASS_START_TIME
-    global PASS_START_COMPILE_NS
     global IS_CLAIM_PASS
+    global PASS_COMPILE_SECONDS
+    global PASS_NODE_PATH
     global ROOT_BLOCKERS
 
     DEPTH = 1
     copy!(Random.default_rng(), SAVED_RNG)  # NOFLOSS
     PASS_START_TIME = time()
-    PASS_START_COMPILE_NS = compile_clock_ns()
     IS_CLAIM_PASS = false
+    PASS_COMPILE_SECONDS = 0.0
+    PASS_NODE_PATH = ""
     push!(SIBLINGS_NAMES, Set{String}())
     push!(CALLED_NAMES, String[])
     push!(IS_LISTING, false)
     push!(IS_SKIPPED, false)
     push!(BLOCKERS, Set{String}())
-    push!(COMPILE_STARTS_NS, PASS_START_COMPILE_NS)
     result = :worked
     try
         for (name, code) in REGISTERED_TESTS
@@ -1301,14 +1472,12 @@ function run_pass()::Symbol
             rethrow(exception)
         end
     finally
-        charge_compile("")
         empty!(TEST_NAMES)
         empty!(SIBLINGS_NAMES)
         empty!(CALLED_NAMES)
         empty!(IS_LISTING)
         empty!(IS_SKIPPED)
         empty!(BLOCKERS)
-        empty!(COMPILE_STARTS_NS)
         FULL_NAME = ""  # NOLINT
         DEPTH = 0  # NOLINT
         count_pass()
@@ -1316,17 +1485,43 @@ function run_pass()::Symbol
     return result
 end
 
-# Adds the time of the pass that just ended, and its compile time, to this runner's counters.
+# Adds the time of the pass that just ended, and its static compile, to this runner's counters. If the runner is
+# traced, records the trace's size and the deepest node the pass entered, so the creator knows which of the trace's
+# compiles belong to the pass.
 function count_pass()::Nothing
     COUNTERS.end_time = time()
     seconds = COUNTERS.end_time - PASS_START_TIME
-    compile_seconds = (compile_clock_ns() - PASS_START_COMPILE_NS) / 1e9
     if IS_CLAIM_PASS
         COUNTERS.claim_seconds += seconds
-        COUNTERS.claim_compile_seconds += compile_seconds
+        COUNTERS.claim_compile_seconds += PASS_COMPILE_SECONDS
     else
         COUNTERS.other_seconds += seconds
-        COUNTERS.other_compile_seconds += compile_seconds
+        COUNTERS.other_compile_seconds += PASS_COMPILE_SECONDS
+    end
+    if !isempty(TRACE_PATH)
+        push!(PASS_TRACE_ENDS, filesize(TRACE_PATH))
+        push!(IS_CLAIM_PASSES, IS_CLAIM_PASS)
+        push!(PASS_NODE_PATHS, PASS_NODE_PATH)
+    end
+    return nothing
+end
+
+# Compiles a node's code just before it runs: its closure, and everything the closure calls statically. Adds the wall
+# time to the pass's static compile and to the node's. Code compiled before takes almost no time. If the runner is
+# traced, records the part of the trace this compile wrote, if any.
+function compile_node_code(@nospecialize(code::Function), path::String)::Nothing
+    global PASS_COMPILE_SECONDS
+    trace_start = isempty(TRACE_PATH) ? 0 : filesize(TRACE_PATH)
+    start_time = time()
+    precompile(code, ())
+    seconds = time() - start_time
+    PASS_COMPILE_SECONDS += seconds
+    NODE_COMPILE_SECONDS[path] = get(NODE_COMPILE_SECONDS, path, 0.0) + seconds
+    if !isempty(TRACE_PATH)
+        trace_end = filesize(TRACE_PATH)
+        if trace_end > trace_start
+            push!(STATIC_WINDOWS, (trace_start, trace_end))
+        end
     end
     return nothing
 end
@@ -1338,6 +1533,7 @@ end
 function parallel_nested_test(@nospecialize(code::Function), name::AbstractString)::Nothing
     global FULL_NAME
     global DEPTH
+    global PASS_NODE_PATH
 
     check_test_name(name, TEST_NAMES)
     if name in SIBLINGS_NAMES[DEPTH]
@@ -1360,7 +1556,6 @@ function parallel_nested_test(@nospecialize(code::Function), name::AbstractStrin
         return nothing
     end
 
-    charge_compile(join(TEST_NAMES, "/"))
     push!(TEST_NAMES, name)
     FULL_NAME = join(TEST_NAMES, "/")
     DEPTH += 1
@@ -1372,9 +1567,10 @@ function parallel_nested_test(@nospecialize(code::Function), name::AbstractStrin
     push!(IS_SKIPPED, false)
     blockers = Set{String}()
     push!(BLOCKERS, blockers)
-    push!(COMPILE_STARTS_NS, compile_clock_ns())
 
     path = join(names, "/")
+    PASS_NODE_PATH = path
+    compile_node_code(code, path)
     is_listed = false
     is_failed = false
     try
@@ -1400,9 +1596,6 @@ function parallel_nested_test(@nospecialize(code::Function), name::AbstractStrin
         pop!(IS_LISTING)
         pop!(IS_SKIPPED)
         pop!(BLOCKERS)
-        charge_compile(path)
-        pop!(COMPILE_STARTS_NS)
-        COMPILE_STARTS_NS[end] = compile_clock_ns()
     end
 
     if !is_failed
