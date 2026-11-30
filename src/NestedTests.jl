@@ -197,7 +197,8 @@ function deep_nested_test(code::Function, name::AbstractString)::Nothing
     is_case = true
     try
         if matches_prefixes(TEST_NAMES)
-            code()
+            # The barrier stops inference from compiling the code of the whole subtree of each top-level test up front.
+            Base.inferencebarrier(code)()
         else
             @debug "Filter $(FULL_NAME)..."
             is_case = false
