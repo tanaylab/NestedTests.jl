@@ -531,7 +531,9 @@ function pass_tests()::Nothing
     @test ran_names == ["first"]
     @test "" in NestedTests.UNSPREAD_PATHS
 
-    # Another runner listed `deep/mid`, and holds both its children, so `deep` is blocked until they end.
+    # Another runner listed `deep/mid`, and holds both its children, so `deep` is blocked until they end. The runner
+    # sees this without entering `deep`, so it runs the code of `deep` only to list it. Once both children end, it ends
+    # `mid` and `deep`, again without entering them.
     prepared_run(["deep/mid", "deep/mid/p", "deep/mid/q"])
     write("$(claim_of("deep/mid")).listed", "p\nq\n")
     ender = @async begin
@@ -541,6 +543,7 @@ function pass_tests()::Nothing
         return nothing
     end
     nested_test("deep") do
+        push!(ran_names, test_name())
         nested_test("mid") do
             for leaf in ("p", "q")
                 nested_test(leaf) do
@@ -552,8 +555,54 @@ function pass_tests()::Nothing
     end
     run_nested_tests()
     wait(ender)
-    @test isempty(ran_names)
+    @test ran_names == ["deep"]
     @test NestedTests.CLAIMED_CASES == Dict("deep" => 1)
+
+    # The runner finds `outer/m` blocked on its way to `outer/n`. Later looks inside `outer` reuse what it found, until
+    # another runner ends `outer/m/p`.
+    prepared_run(["outer/m", "outer/m/p"])
+    write("$(claim_of("outer/m")).listed", "p\n")
+    ender = @async begin
+        sleep(1.0)
+        mkdir("$(claim_of("outer/m/p")).ended")
+        return nothing
+    end
+    nested_test("outer") do
+        nested_test("m") do
+            nested_test("p") do
+                push!(ran_names, test_name())
+                return nothing
+            end
+        end
+        nested_test("n") do
+            push!(ran_names, test_name())
+            return nothing
+        end
+    end
+    run_nested_tests()
+    wait(ender)
+    @test ran_names == ["outer/n"]
+
+    # Another runner claims `racy/x` after the runner looked inside `racy`, but before it got there.
+    prepared_run(String[])
+    ender = @async begin
+        timedwait(() -> isdir(claim_of("racy/x")), 10.0) == :ok || error("racy/x was never claimed")
+        sleep(1.0)
+        mkdir("$(claim_of("racy/x")).ended")
+        return nothing
+    end
+    nested_test("racy") do
+        push!(ran_names, test_name())
+        if count(==("racy"), ran_names) == 2
+            mkdir(claim_of("racy/x"))
+        end
+        nested_test("x") do
+            return nothing
+        end
+    end
+    run_nested_tests()
+    wait(ender)
+    @test ran_names == ["racy", "racy"]
 
     # A parent that fails while its children are listed ends, and its children never run, so their count is unknown.
     run_directory = prepared_run(String[])

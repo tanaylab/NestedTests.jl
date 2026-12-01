@@ -524,28 +524,52 @@ function forget_freed_claim(claim::String)::Nothing
     return nothing
 end
 
-# Whether to enter a parent whose children are known. A child is held while it is claimed and not listed: another runner
-# runs it, or lists its children. Enters the parent if it has an open child that isn't held. Otherwise, if all its
-# children ended, ends it and its ancestors. If some are held, their claims block the pass.
+# Whether to enter a parent whose children are known: whether an open node under it isn't claimed. Otherwise the claims
+# that hold its open nodes block the pass. See `has_unclaimed_node`.
 function look_inside(names::Vector{String})::Bool
-    held_names = Vector{String}[]
-    for child_name in CHILDREN_NAMES[join(names, "/")]
+    held_claims = Set{String}()
+    if has_unclaimed_node(names, held_claims)
+        return true
+    end
+    union!(BLOCKERS[end], held_claims)
+    return false
+end
+
+# Whether an open node under a listed node isn't claimed. Looks at the children last to first, since the runners claim
+# them in order, and into the children which are listed too. A node is held while it is claimed and not listed: another
+# runner runs it, or lists its children. If no open node is left under the node, ends it and its ancestors. Otherwise,
+# blocks it on the claims that hold its open nodes, so the passes skip it until one of them is freed, and adds these
+# claims to `held_claims`.
+function has_unclaimed_node(names::Vector{String}, held_claims::Set{String})::Bool
+    node_held_claims = Set{String}()
+    for child_name in Iterators.reverse(CHILDREN_NAMES[join(names, "/")])
         child_names = vcat(names, [child_name])
-        if is_open(child_names)
-            claim = claim_path(child_names)
-            if !isdir(claim) || isfile("$(claim).listed")
+        if !is_open(child_names)
+            continue
+        end
+        claim = claim_path(child_names)
+        if !isdir(claim)
+            return true
+        end
+        child_path = join(child_names, "/")
+        child_blockers = get(BLOCKED_PATHS, child_path, nothing)
+        if child_blockers !== nothing
+            union!(node_held_claims, child_blockers)
+        elseif haskey(CHILDREN_NAMES, child_path) || read_children(child_names)
+            if has_unclaimed_node(child_names, node_held_claims)
                 return true
             end
-            push!(held_names, child_names)
+        else
+            push!(node_held_claims, claim)
+            get!(BLOCKER_TIMES, claim, time())
         end
     end
-    if isempty(held_names)
+    if isempty(node_held_claims)
         end_node(names, false)
         end_ancestors(names)
     else
-        for child_names in held_names
-            block_on(child_names)
-        end
+        BLOCKED_PATHS[join(names, "/")] = node_held_claims
+        union!(held_claims, node_held_claims)
     end
     return false
 end
