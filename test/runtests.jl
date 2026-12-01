@@ -988,26 +988,25 @@ prune_tests()
 
 function local_claims_tests()::Nothing
     base_directory = mktempdir()
-    claims_directory = mktempdir()
-    @test_throws "NestedTests: --claims requires --run" test_prefixes(["--claims", claims_directory])
+    claims_root = mktempdir()
+    @test_throws "NestedTests: --claims requires --run" test_prefixes(["--claims", joinpath(claims_root, "none")])
 
-    # The claims are in a new directory under the given one, named after the run. A passed run deletes them, and its
-    # link to them.
+    # The claims are in the given directory, which the run creates if needed, and links to. A passed run deletes it,
+    # with anything else in it, such as a runner's compile trace, and its link to it.
     passed_directory = joinpath(base_directory, "passed")
-    test_prefixes(["-r", passed_directory, "--claims", claims_directory * "/"])
+    passed_claims_directory = joinpath(claims_root, "passed")
+    test_prefixes(["-r", passed_directory, "--claims", passed_claims_directory * "/"])
     claims_path = joinpath(passed_directory, "claims")
-    @test islink(claims_path)
-    local_claims_directory = readlink(claims_path)
-    @test dirname(local_claims_directory) == claims_directory
-    @test startswith(basename(local_claims_directory), "passed-")
+    @test readlink(claims_path) == passed_claims_directory
+    write(joinpath(passed_claims_directory, "trace.1.jl"), "")
     empty!(ran_names)
     register_tree()
     printed = printed_by(run_nested_tests)
     @test ran_names == ["top/a", "top/b", "top/c"]
-    @test occursin("NestedTests: deleting $(local_claims_directory) in the background", printed)
+    @test occursin("NestedTests: deleting $(passed_claims_directory) in the background", printed)
     @test !ispath(claims_path)
-    deleted_directory = joinpath(claims_directory, ".deleted")
-    @test timedwait(() -> !ispath(local_claims_directory) && isempty(readdir(deleted_directory)), 10.0) == :ok
+    deleted_directory = joinpath(claims_root, ".deleted")
+    @test timedwait(() -> !ispath(passed_claims_directory) && isempty(readdir(deleted_directory)), 10.0) == :ok
 
     @test_throws "NestedTests: the continued run has no claims: $(passed_directory)" test_prefixes([
         "-r",
@@ -1018,21 +1017,22 @@ function local_claims_tests()::Nothing
 
     # A joiner gives the same --claims, or none.
     joined_directory = joinpath(base_directory, "joined")
-    test_prefixes(["-r", joined_directory, "--claims", claims_directory])
-    @test_throws "keeps its claims under: $(claims_directory)" test_prefixes([
+    joined_claims_directory = joinpath(claims_root, "joined")
+    test_prefixes(["-r", joined_directory, "--claims", joined_claims_directory])
+    @test_throws "keeps its claims in: $(joined_claims_directory)" test_prefixes([
         "-r",
         joined_directory,
         "--claims",
         base_directory,
     ])
-    test_prefixes(["-r", joined_directory, "--claims", claims_directory])
+    test_prefixes(["-r", joined_directory, "--claims", joined_claims_directory])
     @test basename(NestedTests.RUNNER_DIRECTORY) == "2"
     test_prefixes(["-r", joined_directory])
     @test basename(NestedTests.RUNNER_DIRECTORY) == "3"
 
     # A failed run keeps its claims, until a later run that covers it prunes it.
     failed_directory = joinpath(base_directory, "failed")
-    test_prefixes(["-r", failed_directory, "--claims", claims_directory])
+    test_prefixes(["-r", failed_directory, "--claims", joinpath(claims_root, "failed")])
     failed_claims_directory = readlink(joinpath(failed_directory, "claims"))
     nested_test("top") do
         @test true == false

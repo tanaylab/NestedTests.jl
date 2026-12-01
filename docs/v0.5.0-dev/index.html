@@ -316,13 +316,19 @@
 </li>
 <li>
 <code>--claims &lt;dir&gt;
-</code>: when creating the run, keep its claims in a new directory under 
+</code>: when creating the run, keep its claims in 
 <code>&lt;dir&gt;
-</code>, and link to it from the run directory. The claims take most of a run&#39;s file operations, so a 
+</code>, creating it if needed, and link to it from the run directory. Each run needs its own 
 <code>&lt;dir&gt;
-</code> on the local disk makes a run on one machine faster than a run directory on a network file system. A later 
+</code>. The claims take most of a run&#39;s file operations, so a 
+<code>&lt;dir&gt;
+</code> on the local disk makes a run on one machine faster than a run directory on a network file system. A passed run deletes 
+<code>&lt;dir&gt;
+</code> with everything in it. A later 
 <code>--continue
-</code> of the run works only while that directory still exists.
+</code> of the run works only while 
+<code>&lt;dir&gt;
+</code> still exists.
 </li>
 <li>
 <code>--

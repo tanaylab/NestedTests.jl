@@ -113,10 +113,10 @@ The flags are:
   - `-s <fraction>` or `--spread <fraction>`: with `--run`, where this runner starts in each list of sibling tests, as
     a fraction of the list, from 0 (the default) up to but not including 1. Spreading the runners, such as giving
     runner `k` of `n` the fraction `(k - 1) / n`, makes them start on different tests.
-  - `--claims <dir>`: when creating the run, keep its claims in a new directory under `<dir>`, and link to it from the
-    run directory. The claims take most of a run's file operations, so a `<dir>` on the local disk makes a run on
-    one machine faster than a run directory on a network file system. A later `--continue` of the run works only
-    while that directory still exists.
+  - `--claims <dir>`: when creating the run, keep its claims in `<dir>`, creating it if needed, and link to it from the
+    run directory. Each run needs its own `<dir>`. The claims take most of a run's file operations, so a `<dir>` on the
+    local disk makes a run on one machine faster than a run directory on a network file system. A passed run deletes
+    `<dir>` with everything in it. A later `--continue` of the run works only while `<dir>` still exists.
   - `--`: ends the flags. Every argument after it is a prefix, even if it starts with `-`.
 
 An unknown flag is an error. The prefixes must be given together, either before the flags or after them. A relative
@@ -199,7 +199,7 @@ function arguments_settings()::ArgParseSettings
             :help => "with --run, where to start in each list of sibling tests, as a fraction from 0 up to 1",
         ),
         ["--claims"],
-        Dict(:arg_type => String, :help => "when creating the run, keep its claims in a new directory under this one"),
+        Dict(:arg_type => String, :help => "when creating the run, keep its claims in this directory"),
         "prefixes",
         Dict(:arg_type => String, :nargs => '*', :help => "the prefixes of the tests to run"),
     )
@@ -259,9 +259,7 @@ function create_or_join_run(
     if isempty(claims_directory)
         mkdir(joinpath(run_directory, "claims"))
     else
-        local_claims_directory =
-            mktempdir(mkpath(claims_directory); prefix = "$(basename(run_directory))-", cleanup = false)
-        symlink(local_claims_directory, joinpath(run_directory, "claims"))
+        symlink(mkpath(claims_directory), joinpath(run_directory, "claims"))
     end
     mkdir(joinpath(run_directory, "runners"))
     RUNNER_DIRECTORY = claim_runner_directory()
@@ -322,10 +320,10 @@ function join_run(
     end
 
     claims_path = joinpath(run_directory, "claims")
-    run_claims_directory = islink(claims_path) ? dirname(readlink(claims_path)) : ""
+    run_claims_directory = islink(claims_path) ? readlink(claims_path) : ""
     if !isempty(claims_directory) && claims_directory != run_claims_directory
         error(
-            "NestedTests: the run $(run_directory) keeps its claims under: $(run_claims_directory)\n" *
+            "NestedTests: the run $(run_directory) keeps its claims in: $(run_claims_directory)\n" *
             "Give the same --claims, or none",
         )
     end
@@ -1347,7 +1345,7 @@ function report_lines(
     ]
 end
 
-# Deletes the claims of a run in the background. Claims kept under a `--claims` directory are deleted there, if they
+# Deletes the claims of a run in the background. Claims kept in a `--claims` directory are deleted there, if they
 # exist on this machine, and the run's link to them is removed.
 function delete_claims_in_background(run_directory::String)::Nothing
     claims_path = joinpath(run_directory, "claims")

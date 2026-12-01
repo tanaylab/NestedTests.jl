@@ -81,9 +81,10 @@ together:
   - `-s <fraction>` or `--spread <fraction>` sets where the process starts in each list of sibling tests, as a fraction
     of the list from 0 up to 1. Give process `k` of `n` the fraction `(k - 1) / n`, so the processes start on
     different tests.
-  - `--claims <dir>` keeps the run's claims in a new directory under `<dir>`. The claims take most of a run's file
-    operations, so when all the processes run on one machine, a `<dir>` on its local disk makes the run faster than a
-    run directory on a network file system. A later `--continue` of the run works only while that directory exists.
+  - `--claims <dir>` keeps the run's claims in `<dir>`, which each run needs for itself. The claims take most of a
+    run's file operations, so when all the processes run on one machine, a `<dir>` on its local disk makes the run
+    faster than a run directory on a network file system. A passed run deletes `<dir>`. A later `--continue` of the
+    run works only while `<dir>` exists.
   - `--` ends the flags, so a prefix may start with `-`.
 
 The processes walk the tests in order. The first process to reach a test with nested tests runs its code once to list
