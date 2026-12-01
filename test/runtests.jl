@@ -688,8 +688,8 @@ function counters_tests()::Nothing
     @test counters["other_seconds"] > 0
     @test counters["sleep_seconds"] > 0
 
-    # The tests don't run with --trace-compile, so a runner here has no trace.
-    @test isempty(NestedTests.timed_trace_path())
+    # Without --trace-compile, a runner has no trace.
+    @test Base.JLOptions().trace_compile != C_NULL || isempty(NestedTests.timed_trace_path())
 
     test_prefixes(String[])
     return nothing
