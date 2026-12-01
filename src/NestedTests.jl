@@ -124,7 +124,7 @@ The flags are:
   - `--`: ends the flags. Every argument after it is a prefix, even if it starts with `-`.
 
 An unknown flag is an error. The prefixes must be given together, either before the flags or after them. A relative
-directory is resolved against the current directory. The absolute run directory is printed first.
+directory is resolved against the current directory. The runner that creates a run prints its absolute directory.
 
 A runner that joins an existing run inherits its prefixes, its `--continue` directory and its `--claims` directory. If
 it gives them too, they must be the same.
@@ -172,7 +172,6 @@ function test_prefixes(arguments::Vector{String})::Nothing
         end
     else
         RUN_DIRECTORY = abspath(run_directory)
-        println("NestedTests run directory: $(RUN_DIRECTORY)")
         prefixes, CONTINUE_DIRECTORY = create_or_join_run(
             RUN_DIRECTORY,
             continue_directory === nothing ? "" : abspath(continue_directory),
@@ -180,6 +179,11 @@ function test_prefixes(arguments::Vector{String})::Nothing
             prefixes,
             is_expanded,
         )
+        # Only the creator prints the run directory. Runners that resolved different directories create different runs,
+        # so each of them still prints its own.
+        if IS_CREATOR
+            println("NestedTests run directory: $(RUN_DIRECTORY)")
+        end
     end
 
     RUN_PREFIXES = Vector{SubString{String}}[split(prefix, "/") for prefix in prefixes]
@@ -874,6 +878,10 @@ end
 # The terminal this runner started with. During its passes, its stdout goes to its log.
 TERMINAL::IO = devnull
 
+# Whether the terminal is interactive. Only then each status line replaces the one before it. Otherwise, as when the
+# output goes to a file, each status line is a line of its own.
+IS_TERMINAL_INTERACTIVE::Bool = false
+
 # How often a runner prints the status line, and its width.
 STATUS_INTERVAL_SECONDS::Float64 = 10.0
 const STATUS_WIDTH = 79
@@ -908,9 +916,21 @@ function abort_run(reason::String)::Nothing
     return nothing
 end
 
-# Prints a line on the terminal, over the status line.
+# Clears the status line, if the terminal is interactive.
+function clear_status_line()::Nothing
+    if IS_TERMINAL_INTERACTIVE
+        print(TERMINAL, "\r", " "^STATUS_WIDTH, "\r")
+    end
+    return nothing
+end
+
+# Prints a line on the terminal, over the status line if it's interactive.
 function print_terminal_line(text::String)::Nothing
-    println(TERMINAL, "\r", rpad(text, STATUS_WIDTH))
+    if IS_TERMINAL_INTERACTIVE
+        println(TERMINAL, "\r", rpad(text, STATUS_WIDTH))
+    else
+        println(TERMINAL, text)
+    end
     return nothing
 end
 
@@ -953,7 +973,12 @@ function print_status_if_due()::Nothing
             return nothing
         end
         touch(progress_path)
-        print(TERMINAL, "\r", rpad(status_text(passed_count, length(failed_paths)), STATUS_WIDTH))
+        text = status_text(passed_count, length(failed_paths))
+        if IS_TERMINAL_INTERACTIVE
+            print(TERMINAL, "\r", rpad(text, STATUS_WIDTH))
+        else
+            println(TERMINAL, text)
+        end
         flush(TERMINAL)
     finally
         rm(lock_path)
@@ -1000,6 +1025,7 @@ end
 function reset_runner_state!()::Nothing
     global COUNTERS
     global TERMINAL
+    global IS_TERMINAL_INTERACTIVE
     empty!(ENDED_PATHS)
     empty!(CHILDREN_NAMES)
     empty!(BLOCKED_PATHS)
@@ -1014,6 +1040,7 @@ function reset_runner_state!()::Nothing
     empty!(STATIC_WINDOWS)
     COUNTERS = RunnerCounters()
     TERMINAL = stdout
+    IS_TERMINAL_INTERACTIVE = stdout isa Base.TTY
     return nothing
 end
 
@@ -1250,9 +1277,9 @@ function finish_run(start_time_ns::UInt64)::Nothing
         write_dynamic_compiles(dynamic_compiles)
     end
     reading_seconds = time() - reading_start_time
+    clear_status_line()
 
     # A failed parent whose children didn't run hides an unknown number of test cases.
-    print(TERMINAL, "\r", " "^STATUS_WIDTH, "\r")
     failed_lines = String[]
     for (top_name, _) in REGISTERED_TESTS
         if matches_prefixes([top_name])

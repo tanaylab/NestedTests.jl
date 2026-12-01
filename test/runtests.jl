@@ -241,7 +241,8 @@ function arguments_tests()::Nothing
     @test !ispath(joinpath(run_directory, "continue"))
     @test readdir(run_directory) == ["claims", "prefixes", "runners"]
 
-    test_prefixes(["--run", run_directory])
+    # A runner that joins the run doesn't print its directory again.
+    @test isempty(printed_by_test_prefixes(["--run", run_directory]))
     @test NestedTests.RUN_PREFIXES == [["a", "b"]]
     @test NestedTests.SPREAD_FRACTION == 0
 
@@ -1174,7 +1175,19 @@ function status_tests()::Nothing
     rm(joinpath(run_directory, "progress.lock"))
     printed = printed_status(1)
     @test !occursin("Failed: top/b", printed)
-    @test occursin("2 passed, 1 failed", printed)
+    @test occursin(r"^2 passed, 1 failed, 1 running, \d+s elapsed\n$", printed)
+
+    # On an interactive terminal, the status line replaces the one before it, and other lines replace it.
+    printed = printed_by() do
+        NestedTests.reset_runner_state!()
+        Base.setglobal!(NestedTests, :IS_TERMINAL_INTERACTIVE, true)
+        NestedTests.print_status_if_due()
+        NestedTests.print_terminal_line("a line")
+        NestedTests.clear_status_line()
+        return nothing
+    end
+    @test occursin(r"^\r2 passed, 1 failed, 1 running, \d+s elapsed +\ra line +\n\r +\r$", printed)
+    Base.setglobal!(NestedTests, :IS_TERMINAL_INTERACTIVE, false)
     Base.setglobal!(NestedTests, :STATUS_INTERVAL_SECONDS, 10.0)
 
     test_prefixes(String[])
@@ -1373,9 +1386,12 @@ nested_test("runners") do
     expected_leaves = [
         "$(top)/$(middle)/$(leaf)" for top in ("x", "y", "z") for middle in ("1", "2", "3") for leaf in ("p", "q", "r")
     ]
-    @test sort(readlines(log_path)) == expected_leaves
-    if sort(readlines(log_path)) != expected_leaves
-        println("The leaves log: ", repr(read(log_path, String)))
+    # The log is read once, so what is printed on a mismatch is what the test saw.
+    logged_leaves = readlines(log_path)
+    @test sort(logged_leaves) == expected_leaves
+    if sort(logged_leaves) != expected_leaves
+        println("Missing leaves: ", setdiff(expected_leaves, logged_leaves))
+        println("The leaves log: ", repr(join(logged_leaves, "\n")))
         for (_, output) in results
             println("A runner's output: ", repr(output))
         end
