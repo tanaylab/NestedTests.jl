@@ -504,14 +504,6 @@ function end_ancestors(names::Vector{String})::Nothing
     return nothing
 end
 
-# Records that a node's claim blocks the current pass from the work in it.
-function block_on(names::Vector{String})::Nothing
-    claim = claim_path(names)
-    push!(BLOCKERS[end], claim)
-    get!(BLOCKER_TIMES, claim, time())
-    return nothing
-end
-
 # Whether a claim no longer blocks: its node ended, or was listed so other runners can enter it.
 function is_freed(claim::String)::Bool
     return isdir("$(claim).ended") || isfile("$(claim).listed")
@@ -524,92 +516,93 @@ function forget_freed_claim(claim::String)::Nothing
     return nothing
 end
 
-# Whether to enter a parent whose children are known: whether an open node under it isn't claimed. Otherwise the claims
-# that hold its open nodes block the pass. See `has_unclaimed_node`.
-function look_inside(names::Vector{String})::Bool
-    held_claims = Set{String}()
-    if has_unclaimed_node(names, held_claims)
-        return true
+# Finds the next node for this runner, and claims it. Runs no test code. The leaves are on a ring, and each runner scans
+# it from its own start point: the child at its spread fraction, at each level. The scan goes from the start point to
+# the end of the tree, then from its beginning. Inside a node off the start path, it starts at the runner's fraction
+# among the node's children, and wraps around them, so runners that meet in a subtree start far apart in it. Returns the
+# claimed node's names, or `nothing` if no node is left to claim. Then the claims in `held_claims` hold the open nodes.
+function find_target(held_claims::Set{String})::Union{Vector{String}, Nothing}
+    if SPREAD_FRACTION > 0
+        target = find_target_under(String[], true, held_claims)
+        if target !== nothing
+            return target
+        end
     end
-    union!(BLOCKERS[end], held_claims)
-    return false
+    return find_target_under(String[], false, held_claims)
 end
 
-# Whether an open node under a listed node isn't claimed. Looks at the children last to first, since the runners claim
-# them in order, and into the children which are listed too. A node is held while it is claimed and not listed: another
-# runner runs it, or lists its children. If no open node is left under the node, ends it and its ancestors. Otherwise,
-# blocks it on the claims that hold its open nodes, so the passes skip it until one of them is freed, and adds these
-# claims to `held_claims`.
-function has_unclaimed_node(names::Vector{String}, held_claims::Set{String})::Bool
+# Finds and claims the next node under a listed node. With `is_from_start_point`, the node is on the runner's start
+# path, and the scan skips its children before the start point. Otherwise it looks at all of them. Then, if it finds no
+# node to claim, it ends the node if all under it ended, or else blocks it on the claims that hold its open nodes, so
+# the next searches skip it until one of these claims is freed. A node is held while it is claimed and not listed:
+# another runner runs it, or lists its children.
+function find_target_under(
+    names::Vector{String},
+    is_from_start_point::Bool,
+    held_claims::Set{String},
+)::Union{Vector{String}, Nothing}
+    path = join(names, "/")
+    children_names = CHILDREN_NAMES[path]
+    children_count = length(children_names)
+    start_index = floor(Int, SPREAD_FRACTION * children_count) + 1
+    if is_from_start_point
+        indices = start_index:children_count
+    elseif isempty(names)
+        indices = 1:children_count
+    else
+        indices = vcat(start_index:children_count, 1:(start_index - 1))
+    end
+
     node_held_claims = Set{String}()
-    for child_name in Iterators.reverse(CHILDREN_NAMES[join(names, "/")])
-        child_names = vcat(names, [child_name])
+    for index in indices
+        child_names = vcat(names, [children_names[index]])
         if !is_open(child_names)
             continue
-        end
-        claim = claim_path(child_names)
-        if !isdir(claim)
-            return true
         end
         child_path = join(child_names, "/")
         child_blockers = get(BLOCKED_PATHS, child_path, nothing)
         if child_blockers !== nothing
             union!(node_held_claims, child_blockers)
-        elseif haskey(CHILDREN_NAMES, child_path) || read_children(child_names)
-            if has_unclaimed_node(child_names, node_held_claims)
-                return true
+            continue
+        end
+        claim = claim_path(child_names)
+        if !isdir(claim) && claim_node(child_names)
+            return child_names
+        end
+        if haskey(CHILDREN_NAMES, child_path) || read_children(child_names)
+            target = find_target_under(child_names, is_from_start_point && index == start_index, node_held_claims)
+            if target !== nothing
+                return target
             end
         else
             push!(node_held_claims, claim)
             get!(BLOCKER_TIMES, claim, time())
         end
     end
-    if isempty(node_held_claims)
-        end_node(names, false)
-        end_ancestors(names)
-    else
-        BLOCKED_PATHS[join(names, "/")] = node_held_claims
-        union!(held_claims, node_held_claims)
+
+    if !is_from_start_point && !isempty(names)
+        if isempty(node_held_claims)
+            end_node(names, false)
+            end_ancestors(names)
+        else
+            BLOCKED_PATHS[path] = node_held_claims
+        end
     end
-    return false
+    union!(held_claims, node_held_claims)
+    return nothing
 end
 
-# Whether the pass skips a child to spread the runners: the child comes before the spread fraction of its siblings, and
-# a sibling from there on is open. Once all the siblings from there on ended, the runner stops spreading in the parent.
-function is_spread_skipped(names::Vector{String})::Bool
-    if SPREAD_FRACTION == 0
-        return false
-    end
-    parent_names = names[1:(end - 1)]
-    parent_path = join(parent_names, "/")
-    children_names = get(CHILDREN_NAMES, parent_path, nothing)
-    if children_names === nothing || parent_path in UNSPREAD_PATHS
-        return false
-    end
-    start_index = floor(Int, SPREAD_FRACTION * length(children_names)) + 1
-    index = findfirst(==(names[end]), children_names)
-    if index === nothing || index >= start_index || !is_open(names)
-        return false
-    end
-    if has_open_child(parent_names, children_names[start_index:end])
-        return true
-    end
-    push!(UNSPREAD_PATHS, parent_path)
-    return false
-end
-
-# What this runner knows of the claims, by the path of each node: the nodes that ended, the nodes it tried to claim,
-# and the children of each listed parent, in the order its code calls them. The root's are the registered tests.
+# What this runner knows of the claims, by the path of each node: the nodes that ended, and the children of each listed
+# parent, in the order its code calls them. The root's are the registered tests.
 const ENDED_PATHS = Set{String}()
-const EXISTING_PATHS = Set{String}()
 const CHILDREN_NAMES = Dict{String, Vector{String}}()
 
-# The parents in which this runner stopped spreading. It starts in them from their first child.
-const UNSPREAD_PATHS = Set{String}()
-
-# The nodes whose work this runner found blocked, with the claims that block each. The pass skips a blocked node, and
+# The nodes whose work this runner found blocked, with the claims that block each. The search skips a blocked node, and
 # its claims block the pass, until one of them is freed.
 const BLOCKED_PATHS = Dict{String, Set{String}}()
+
+# The names of the node the current pass claimed, and walks to.
+const TARGET_NAMES = String[]
 
 # When this runner first saw each blocking claim. A blocked runner checks the oldest first.
 const BLOCKER_TIMES = Dict{String, Float64}()
@@ -621,12 +614,10 @@ ROOT_BLOCKERS::Set{String} = Set{String}()
 const MIN_BACKOFF_SECONDS = 0.05
 const MAX_BACKOFF_SECONDS = 1.0
 
-# For each node the current pass entered: the names of the children its code called, whether the pass only lists them,
-# whether it skipped a child to spread, and the claims that blocked its children.
+# For each node the current pass entered: the names of the children its code called, and whether the pass only lists
+# them.
 const CALLED_NAMES = Vector{String}[]
 const IS_LISTING = Bool[]
-const IS_SKIPPED = Bool[]
-const BLOCKERS = Set{String}[]
 
 # The number of nodes this runner claimed, per top-level test.
 const CLAIMED_CASES = Dict{String, Int}()
@@ -996,9 +987,7 @@ function reset_runner_state!()::Nothing
     global COUNTERS
     global TERMINAL
     empty!(ENDED_PATHS)
-    empty!(EXISTING_PATHS)
     empty!(CHILDREN_NAMES)
-    empty!(UNSPREAD_PATHS)
     empty!(BLOCKED_PATHS)
     empty!(BLOCKER_TIMES)
     empty!(CLAIMED_CASES)
@@ -1455,9 +1444,9 @@ function has_live_runner(run_directory::String)::Bool
     end
 end
 
-# Runs one pass from the root, whose code calls the registered top-level tests in order. Returns `:worked` if the pass
-# ended or listed a node, or learned where the work is. Returns `:blocked` if other runners' claims block all the work,
-# with the claims in `ROOT_BLOCKERS`. Returns `:finished` if all the tests ended.
+# Runs one pass. It first finds and claims the next node, then walks to it from the root, whose code calls the
+# registered top-level tests in order. Returns `:worked` if the pass claimed a node. Returns `:blocked` if other
+# runners' claims block all the work, with the claims in `ROOT_BLOCKERS`. Returns `:finished` if all the tests ended.
 function run_pass()::Symbol
     global DEPTH
     global FULL_NAME
@@ -1476,18 +1465,19 @@ function run_pass()::Symbol
     push!(SIBLINGS_NAMES, Set{String}())
     push!(CALLED_NAMES, String[])
     push!(IS_LISTING, false)
-    push!(IS_SKIPPED, false)
-    push!(BLOCKERS, Set{String}())
     result = :worked
     try
-        for (name, code) in REGISTERED_TESTS
-            parallel_nested_test(code, name)
-        end
-        if IS_SKIPPED[1]
-            push!(UNSPREAD_PATHS, "")
-        else
-            ROOT_BLOCKERS = BLOCKERS[1]
+        held_claims = Set{String}()
+        target_names = find_target(held_claims)
+        if target_names === nothing
+            ROOT_BLOCKERS = held_claims
             result = isempty(ROOT_BLOCKERS) ? :finished : :blocked
+        else
+            append!(TARGET_NAMES, target_names)
+            @assert any(registered -> registered.first == TARGET_NAMES[1], REGISTERED_TESTS)
+            for (name, code) in REGISTERED_TESTS
+                parallel_nested_test(code, name)
+            end
         end
     catch exception
         if !(exception isa DoneNestedTestException)
@@ -1498,8 +1488,7 @@ function run_pass()::Symbol
         empty!(SIBLINGS_NAMES)
         empty!(CALLED_NAMES)
         empty!(IS_LISTING)
-        empty!(IS_SKIPPED)
-        empty!(BLOCKERS)
+        empty!(TARGET_NAMES)
         FULL_NAME = ""  # NOLINT
         DEPTH = 0  # NOLINT
         count_pass()
@@ -1548,10 +1537,9 @@ function compile_node_code(@nospecialize(code::Function), path::String)::Nothing
     return nothing
 end
 
-# A node in a parallel pass. The pass walks the tree in order, and enters the first node with work. A node it claimed
-# runs with its children skipped, to list them, and that ends the pass. A leaf ends then. A parent ends when all its
-# children ended, or when it fails. A pass that ends a node ends there. A node whose open children are all blocked ends
-# the pass, and is skipped until a blocking claim is freed.
+# A node in a parallel pass. The pass enters only the nodes on the path to its target. The target runs with its
+# children skipped, to list them, and that ends the pass. A leaf target ends then. A parent ends when all its children
+# ended, or when it fails. A node on the path whose code doesn't call the next node of the path is an error.
 function parallel_nested_test(@nospecialize(code::Function), name::AbstractString)::Nothing
     global FULL_NAME
     global DEPTH
@@ -1568,11 +1556,6 @@ function parallel_nested_test(@nospecialize(code::Function), name::AbstractStrin
     end
 
     names = vcat(TEST_NAMES, [String(name)])
-    if is_spread_skipped(names)
-        IS_SKIPPED[end] = true
-        return nothing
-    end
-
     entry = enter_parallel_node(names)
     if entry == :skip
         return nothing
@@ -1585,12 +1568,8 @@ function parallel_nested_test(@nospecialize(code::Function), name::AbstractStrin
     called_names = String[]
     push!(CALLED_NAMES, called_names)
     push!(IS_LISTING, entry == :list)
-    is_skipped = false
-    push!(IS_SKIPPED, false)
-    blockers = Set{String}()
-    push!(BLOCKERS, blockers)
 
-    path = join(names, "/")
+    path = join(names, "/")::String
     PASS_NODE_PATH = path
     compile_node_code(code, path)
     is_listed = false
@@ -1599,7 +1578,6 @@ function parallel_nested_test(@nospecialize(code::Function), name::AbstractStrin
         # The barrier stops inference from compiling the code of the whole subtree of each top-level test up front.
         Base.inferencebarrier(code)()
         is_listed = entry == :list && !isempty(called_names)
-        is_skipped = IS_SKIPPED[end]
     catch exception
         if !(exception isa Test.FallbackTestSetException)
             rethrow(exception)
@@ -1616,20 +1594,17 @@ function parallel_nested_test(@nospecialize(code::Function), name::AbstractStrin
         pop!(SIBLINGS_NAMES)
         pop!(CALLED_NAMES)
         pop!(IS_LISTING)
-        pop!(IS_SKIPPED)
-        pop!(BLOCKERS)
     end
 
     if !is_failed
         if is_listed
             write_children(names, called_names)
             return throw(DoneNestedTestException(true))
-        elseif is_skipped
-            push!(UNSPREAD_PATHS, path)
-            return throw(DoneNestedTestException(false))
-        elseif !isempty(blockers)
-            BLOCKED_PATHS[path] = blockers
-            return throw(DoneNestedTestException(false))
+        elseif entry == :enter
+            error(
+                "NestedTests: the code of the test $(path) didn't call the test: " *
+                join(TARGET_NAMES[1:(length(names) + 1)], "/"),
+            )
         end
     end
 
@@ -1638,40 +1613,20 @@ function parallel_nested_test(@nospecialize(code::Function), name::AbstractStrin
     return throw(DoneNestedTestException(true))
 end
 
-# How a parallel pass treats a node: `:skip`, `:enter`, or `:list` to enter it only to list its children. It skips a
-# node the prefixes filter out, one that ended, and one it found blocked. It lists a node it claims. It enters a node
-# another runner listed, if `look_inside` finds work there. Another runner's node that isn't listed blocks the pass.
+# How a parallel pass treats a node: `:enter` a node on the path to its target, `:list` the target itself, to run it
+# with its children skipped, and `:skip` any other node.
 function enter_parallel_node(names::Vector{String})::Symbol
     global IS_CLAIM_PASS
 
-    path = join(names, "/")
-    if !matches_prefixes(names) || path in ENDED_PATHS
+    if length(names) > length(TARGET_NAMES) || view(TARGET_NAMES, 1:length(names)) != names
         return :skip
+    elseif length(names) < length(TARGET_NAMES)
+        return :enter
     end
-    blockers = get(BLOCKED_PATHS, path, nothing)
-    if blockers !== nothing
-        union!(BLOCKERS[end], blockers)
-        return :skip
-    end
-
-    if !(path in EXISTING_PATHS)
-        push!(EXISTING_PATHS, path)
-        if claim_node(names)
-            CLAIMED_CASES[names[1]] = get(CLAIMED_CASES, names[1], 0) + 1
-            IS_CLAIM_PASS = true
-            @info "Test $(path)..."
-            return :list
-        end
-    end
-
-    if is_ended(names)
-        return :skip
-    end
-    if !haskey(CHILDREN_NAMES, path) && !read_children(names)
-        block_on(names)
-        return :skip
-    end
-    return look_inside(names) ? :enter : :skip
+    CLAIMED_CASES[names[1]] = get(CLAIMED_CASES, names[1], 0) + 1
+    IS_CLAIM_PASS = true
+    @info "Test $(join(names, "/"))..."
+    return :list
 end
 
 """

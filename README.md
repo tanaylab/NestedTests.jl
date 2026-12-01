@@ -87,9 +87,10 @@ together:
     run works only while `<dir>` exists.
   - `--` ends the flags, so a prefix may start with `-`.
 
-The processes walk the tests in order. The first process to reach a test with nested tests runs its code once to list
-them, then the processes share them. If that code fails, the nested tests don't run, and the count of test cases of
-its top-level test is shown as `?`.
+Before it runs any test code, a process finds the next test to run, and claims it. It looks from its start point to
+the end of the tests, then from their beginning. Then it runs only the setup code on the way to that test. The first
+process to claim a test with nested tests runs its code once to list them, then the processes share them. If that code
+fails, the nested tests don't run, and the count of test cases of its top-level test is shown as `?`.
 
 Each process writes its test output to a log in the run directory, and prints one line with its counts. One of them
 prints a status line every 10 seconds. The process that created the run waits for the others, prints one line per

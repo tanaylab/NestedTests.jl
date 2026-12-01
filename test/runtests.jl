@@ -499,7 +499,7 @@ function pass_tests()::Nothing
     run_nested_tests()
     @test ran_names == ["top/b", "top/c", "top/a"]
 
-    # Other runners hold the children from the spread on, so the runner stops spreading, and runs `top/a`.
+    # Other runners hold the children from the spread on, so the runner looks from the beginning, and runs `top/a`.
     prepared_run(["top/b", "top/c"]; arguments = ["--spread", "0.5"])
     ender = @async begin
         sleep(1.0)
@@ -511,7 +511,6 @@ function pass_tests()::Nothing
     run_nested_tests()
     wait(ender)
     @test ran_names == ["top/a"]
-    @test "top" in NestedTests.UNSPREAD_PATHS
 
     # The same among the top-level tests: another runner holds `second`, so the runner runs `first`.
     prepared_run(["second"]; arguments = ["--spread", "0.5"])
@@ -529,11 +528,26 @@ function pass_tests()::Nothing
     run_nested_tests()
     wait(ender)
     @test ran_names == ["first"]
-    @test "" in NestedTests.UNSPREAD_PATHS
 
-    # Another runner listed `deep/mid`, and holds both its children, so `deep` is blocked until they end. The runner
-    # sees this without entering `deep`, so it runs the code of `deep` only to list it. Once both children end, it ends
-    # `mid` and `deep`, again without entering them.
+    # With the spread, the runner starts at `two/b`, and goes on to `three` at its own fraction of `three`. Then it
+    # looks from the beginning, at `one`, and at the rest of `two`.
+    prepared_run(String[]; arguments = ["--spread", "0.5"])
+    for (top, leaves) in (("one", ("a", "b")), ("two", ("a", "b")), ("three", ("p", "q", "r", "s")))
+        nested_test(top) do
+            for leaf in leaves
+                nested_test(leaf) do
+                    push!(ran_names, test_name())
+                    return nothing
+                end
+            end
+        end
+    end
+    run_nested_tests()
+    @test ran_names == ["two/b", "three/r", "three/s", "three/p", "three/q", "one/b", "one/a", "two/a"]
+
+    # Another runner listed `deep/mid`, and holds both its children, so `deep` is blocked until they end. The search
+    # sees this without running any code, so the runner runs the code of `deep` only to list it. Once both children end,
+    # the search ends `mid` and `deep`.
     prepared_run(["deep/mid", "deep/mid/p", "deep/mid/q"])
     write("$(claim_of("deep/mid")).listed", "p\nq\n")
     ender = @async begin
@@ -558,8 +572,8 @@ function pass_tests()::Nothing
     @test ran_names == ["deep"]
     @test NestedTests.CLAIMED_CASES == Dict("deep" => 1)
 
-    # The runner finds `outer/m` blocked on its way to `outer/n`. Later looks inside `outer` reuse what it found, until
-    # another runner ends `outer/m/p`.
+    # The search finds `outer/m` blocked, and claims `outer/n`. Later searches skip `outer/m` without looking inside it,
+    # until another runner ends `outer/m/p`.
     prepared_run(["outer/m", "outer/m/p"])
     write("$(claim_of("outer/m")).listed", "p\n")
     ender = @async begin
@@ -583,26 +597,33 @@ function pass_tests()::Nothing
     wait(ender)
     @test ran_names == ["outer/n"]
 
-    # Another runner claims `racy/x` after the runner looked inside `racy`, but before it got there.
+    # The code of `fickle` calls `x` only when it is listed, so the pass to `fickle/x` can't get there.
     prepared_run(String[])
-    ender = @async begin
-        timedwait(() -> isdir(claim_of("racy/x")), 10.0) == :ok || error("racy/x was never claimed")
-        sleep(1.0)
-        mkdir("$(claim_of("racy/x")).ended")
-        return nothing
-    end
-    nested_test("racy") do
+    nested_test("fickle") do
         push!(ran_names, test_name())
-        if count(==("racy"), ran_names) == 2
-            mkdir(claim_of("racy/x"))
+        if length(ran_names) == 1
+            nested_test("x") do
+                return nothing
+            end
         end
+    end
+    @test_throws "NestedTests: the code of the test fickle didn't call the test: fickle/x" run_nested_tests()
+
+    # `shaky` fails on the way to `shaky/x`, which the runner claimed. So `shaky` ends, failed, and `x` never runs.
+    prepared_run(String[])
+    nested_test("shaky") do
+        push!(ran_names, test_name())
+        @test length(ran_names) == 1
         nested_test("x") do
             return nothing
         end
     end
-    run_nested_tests()
-    wait(ender)
-    @test ran_names == ["racy", "racy"]
+    @test_throws "shaky/... : 1 failed" begin
+        println("Ignore the test failure:")
+        run_nested_tests()
+    end
+    @test ran_names == ["shaky", "shaky"]
+    @test claimed_entries() == ["shaky", "shaky.ended", "shaky.failed", "shaky.listed", "shaky/x"]
 
     # A parent that fails while its children are listed ends, and its children never run, so their count is unknown.
     run_directory = prepared_run(String[])
