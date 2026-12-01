@@ -83,14 +83,15 @@ together:
     different tests.
   - `--claims <dir>` keeps the run's claims in `<dir>`, which each run needs for itself. The claims take most of a
     run's file operations, so when all the processes run on one machine, a `<dir>` on its local disk makes the run
-    faster than a run directory on a network file system. A passed run deletes `<dir>`. A later `--continue` of the
-    run works only while `<dir>` exists.
+    faster than a run directory on a network file system. A passed run empties `<dir>`, and a later run deletes it
+    when it prunes the passed one. A later `--continue` of the run works only while `<dir>` exists.
   - `--` ends the flags, so a prefix may start with `-`.
 
 Before it runs any test code, a process finds the next test to run, and claims it. It looks from its start point to
 the end of the tests, then from their beginning. Then it runs only the setup code on the way to that test. The first
 process to claim a test with nested tests runs its code once to list them, then the processes share them. If that code
-fails, the nested tests don't run, and the count of test cases of its top-level test is shown as `?`.
+fails, the nested tests don't run, and the count of test cases of its top-level test is shown as `?`. A process which
+starts after the run passed, as a slow one may with few tests, runs nothing and doesn't fail.
 
 Each process writes its test output to a log in the run directory, and prints one line with its counts. One of them
 prints a status line every 10 seconds. The process that created the run waits for the others, prints one line per

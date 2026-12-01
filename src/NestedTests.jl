@@ -91,6 +91,9 @@ RUNNER_DIRECTORY::String = ""
 # Whether this runner created the run. The creator also ends it.
 IS_CREATOR::Bool = false
 
+# Whether the run this runner joined had already passed, so it has nothing to run.
+HAS_RUN_PASSED::Bool = false
+
 # Where this runner starts in each list of sibling tests, as a fraction of the list.
 SPREAD_FRACTION::Float64 = 0.0
 
@@ -115,8 +118,9 @@ The flags are:
     runner `k` of `n` the fraction `(k - 1) / n`, makes them start on different tests.
   - `--claims <dir>`: when creating the run, keep its claims in `<dir>`, creating it if needed, and link to it from the
     run directory. Each run needs its own `<dir>`. The claims take most of a run's file operations, so a `<dir>` on the
-    local disk makes a run on one machine faster than a run directory on a network file system. A passed run deletes
-    `<dir>` with everything in it. A later `--continue` of the run works only while `<dir>` still exists.
+    local disk makes a run on one machine faster than a run directory on a network file system. A passed run empties
+    `<dir>`, and a later run deletes it when it prunes the passed one. A later `--continue` of the run works only while
+    `<dir>` still exists.
   - `--`: ends the flags. Every argument after it is a prefix, even if it starts with `-`.
 
 An unknown flag is an error. The prefixes must be given together, either before the flags or after them. A relative
@@ -131,6 +135,7 @@ function test_prefixes(arguments::Vector{String})::Nothing
     global CONTINUE_DIRECTORY
     global RUNNER_DIRECTORY
     global IS_CREATOR
+    global HAS_RUN_PASSED
     global SPREAD_FRACTION
 
     parsed_arguments = parse_args(arguments, arguments_settings())
@@ -146,6 +151,7 @@ function test_prefixes(arguments::Vector{String})::Nothing
     CONTINUE_DIRECTORY = ""
     RUNNER_DIRECTORY = ""
     IS_CREATOR = false
+    HAS_RUN_PASSED = false
     SPREAD_FRACTION = something(spread_fraction, 0.0)
 
     if is_expanded && continue_directory === nothing
@@ -277,7 +283,8 @@ function create_or_join_run(
 end
 
 # Joins a run another runner created. Waits until its creator has written its prefixes. Fails if the creator died
-# first, or if the directory holds anything a run being created doesn't. Then claims a runner directory.
+# first, or if the directory holds anything a run being created doesn't. A run that already passed leaves this runner
+# nothing to run, and one that failed is an error. Otherwise claims a runner directory.
 function join_run(
     run_directory::String,
     continue_directory::String,
@@ -285,6 +292,7 @@ function join_run(
     requested_prefixes::Union{Vector{String}, Nothing},
 )::Tuple{Vector{String}, String}
     global RUNNER_DIRECTORY
+    global HAS_RUN_PASSED
 
     prefixes_path = joinpath(run_directory, "prefixes")
     while !isfile(prefixes_path)
@@ -297,8 +305,14 @@ function join_run(
         sleep(0.1)
     end
 
-    if isfile(joinpath(run_directory, "status"))
-        error("NestedTests: the run $(run_directory) has ended; use a new run directory")
+    status_path = joinpath(run_directory, "status")
+    if isfile(status_path)
+        if readchomp(status_path) != "passed"
+            error("NestedTests: the run $(run_directory) has ended; use a new run directory")
+        end
+        HAS_RUN_PASSED = true
+        println("NestedTests: the run $(run_directory) already passed, so this runner has nothing to run")
+        return (read_run_prefixes(run_directory), "")
     end
 
     run_prefixes = read_run_prefixes(run_directory)
@@ -1051,19 +1065,22 @@ function run_parallel_tests()::Nothing
     return nothing
 end
 
-# Runs passes until all the tests ended, or the run is aborted. While other runners' claims block all the work, checks
-# them, the oldest first, and sleeps between the checks. Returns the runner's status: passed, failed or aborted.
+# Runs passes until all the tests ended, or the run is aborted, or it passed. While other runners' claims block all the
+# work, checks them, the oldest first, and sleeps between the checks. Returns the runner's status: passed, failed or
+# aborted.
 function run_passes()::String
     global TRACE_PATH
     global TRACE_START
 
     abort_path = joinpath(RUN_DIRECTORY, "abort")
+    passed_path = joinpath(RUN_DIRECTORY, "claims", PASSED_MARKER)
     backoff_seconds = MIN_BACKOFF_SECONDS
     next_status_time = 0.0
     TRACE_PATH = timed_trace_path()
     TRACE_START = isempty(TRACE_PATH) ? 0 : filesize(TRACE_PATH)
     COUNTERS.start_time = time()
-    while !isfile(abort_path)
+    # A runner which started late may find the run passed, and its claims being deleted, so it stops.
+    while !isfile(abort_path) && !isfile(passed_path)
         if time() >= next_status_time
             next_status_time = time() + STATUS_INTERVAL_SECONDS
             print_status_if_due()
@@ -1275,7 +1292,7 @@ function finish_run(start_time_ns::UInt64)::Nothing
     if !is_passed
         throw(Test.FallbackTestSetException(join(failed_lines, "\n")))
     end
-    delete_claims_in_background(RUN_DIRECTORY)
+    empty_claims_in_background(RUN_DIRECTORY)
     prune_older_runs()
 
     elapsed_time_s = (time_ns() - start_time_ns) / 1e9
@@ -1356,6 +1373,21 @@ function report_lines(
         "  speedup $(@sprintf("%.1f", speedup))x over an estimated serial $(report_duration(serial_seconds)) " *
         "($(round(Int, 100 * speedup / runners))% of the ideal $(runners)x)",
     ]
+end
+
+# The marker a passed run leaves in its claims. It starts with `.`, so no test's claim has its name.
+const PASSED_MARKER = ".passed"
+
+# Deletes the claims of a passed run in the background, but keeps their directory, with a marker that the run passed.
+# A runner which starts late, after the run passed, may still write its compile trace there, and stops at the marker.
+# A later run deletes the directory when it prunes this one.
+function empty_claims_in_background(run_directory::String)::Nothing
+    claims_directory = realpath(joinpath(run_directory, "claims"))
+    touch(joinpath(claims_directory, PASSED_MARKER))
+    empty_command = `find $(claims_directory) -mindepth 1 -not -name $(PASSED_MARKER) -delete`
+    run(pipeline(detach(empty_command); stdout = devnull, stderr = devnull); wait = false)
+    println("NestedTests: emptying $(claims_directory) in the background, except for $(PASSED_MARKER)")
+    return nothing
 end
 
 # Deletes the claims of a run in the background. Claims kept in a `--claims` directory are deleted there, if they
@@ -1700,7 +1732,7 @@ With a run directory (`--run`, see [`test_prefixes`](@ref)), this process is one
 claims the tests no other runner has claimed, so no test runs twice. A runner's test output goes to its log, in the run
 directory, and it prints one line with its counts. It returns once every test in the run has ended, in any runner. The
 runner that created the run then waits for the others, prints one line per top-level test and the logs of the runners
-that didn't pass, and fails if the run did.
+that didn't pass, and fails if the run did. A runner which starts after the run passed runs nothing, and doesn't fail.
 """
 function run_nested_tests()::Nothing
     global SAVED_RNG
@@ -1708,7 +1740,9 @@ function run_nested_tests()::Nothing
 
     if !isempty(RUN_DIRECTORY)
         try
-            run_parallel_tests()
+            if !HAS_RUN_PASSED
+                run_parallel_tests()
+            end
         finally
             empty!(REGISTERED_TESTS)
         end

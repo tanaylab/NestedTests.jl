@@ -195,7 +195,7 @@
 <a href="index.html#NestedTests.test_prefixes">
 <code>test_prefixes
 </code>
-</a>), this process is one of the run&#39;s runners. Each runner claims the tests no other runner has claimed, so no test runs twice. A runner&#39;s test output goes to its log, in the run directory, and it prints one line with its counts. It returns once every test in the run has ended, in any runner. The runner that created the run then waits for the others, prints one line per top-level test and the logs of the runners that didn&#39;t pass, and fails if the run did.
+</a>), this process is one of the run&#39;s runners. Each runner claims the tests no other runner has claimed, so no test runs twice. A runner&#39;s test output goes to its log, in the run directory, and it prints one line with its counts. It returns once every test in the run has ended, in any runner. The runner that created the run then waits for the others, prints one line per top-level test and the logs of the runners that didn&#39;t pass, and fails if the run did. A runner which starts after the run passed runs nothing, and doesn&#39;t fail.
 </p>
 </div>
 </section>
@@ -322,9 +322,9 @@
 <code>&lt;dir&gt;
 </code>. The claims take most of a run&#39;s file operations, so a 
 <code>&lt;dir&gt;
-</code> on the local disk makes a run on one machine faster than a run directory on a network file system. A passed run deletes 
+</code> on the local disk makes a run on one machine faster than a run directory on a network file system. A passed run empties 
 <code>&lt;dir&gt;
-</code> with everything in it. A later 
+</code>, and a later run deletes it when it prunes the passed one. A later 
 <code>--continue
 </code> of the run works only while 
 <code>&lt;dir&gt;

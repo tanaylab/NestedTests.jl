@@ -317,7 +317,18 @@ function arguments_tests()::Nothing
     wait(writer)
     @test NestedTests.RUN_PREFIXES == [["late"]]
 
+    # A runner which joins a run that already passed has nothing to run. One that failed can't be joined.
     write(joinpath(run_directory, "status"), "passed\n")
+    printed = printed_by_test_prefixes(["-r", run_directory])
+    @test occursin("NestedTests: the run $(run_directory) already passed, so this runner has nothing to run", printed)
+    @test NestedTests.HAS_RUN_PASSED
+    @test isempty(NestedTests.RUNNER_DIRECTORY)
+    nested_test("unran") do
+        return nothing
+    end
+    run_nested_tests()
+    @test isempty(NestedTests.REGISTERED_TESTS)
+    write(joinpath(run_directory, "status"), "failed\n")
     @test_throws "has ended; use a new run directory" test_prefixes(["-r", run_directory])
 
     test_prefixes(String[])
@@ -466,7 +477,7 @@ function pass_tests()::Nothing
     run_nested_tests()
     @test ran_names == ["top/b", "top/c"]
     @test NestedTests.CLAIMED_CASES == Dict("top" => 3)
-    @test !ispath(joinpath(NestedTests.RUN_DIRECTORY, "claims"))
+    @test timedwait(() -> readdir(joinpath(NestedTests.RUN_DIRECTORY, "claims")) == [".passed"], 10.0) == :ok
     @test read(joinpath(NestedTests.RUN_DIRECTORY, "status"), String) == "passed\n"
 
     # Another runner holds `top/a`, and ends it later.
@@ -981,15 +992,19 @@ function finish_tests()::Nothing
     @test ran_names == ["top/b", "top/c"]
     @test fixed_results(run_directory, "1") == ["status\tpassed", "cases\ttop\t3"]
 
-    # The claims are deleted in the background, and nothing is left of them.
-    deleted_directory = joinpath(dirname(run_directory), ".deleted")
-    @test occursin(
-        "NestedTests: deleting $(run_directory)/claims in the background: moved it to $(deleted_directory)/run-claims-",
-        printed,
-    )
-    @test timedwait(() -> isempty(readdir(deleted_directory)), 10.0) == :ok
+    # The claims are emptied in the background. Their directory stays, with only the marker that the run passed.
+    claims_directory = realpath(joinpath(run_directory, "claims"))
+    @test occursin("NestedTests: emptying $(claims_directory) in the background, except for .passed", printed)
+    @test timedwait(() -> readdir(claims_directory) == [".passed"], 10.0) == :ok
     @test occursin("Test top/b...", read(joinpath(runner_directory, "log"), String))
     @test read(joinpath(run_directory, "status"), String) == "passed\n"
+
+    # A runner which finds that marker, since it started after the run passed, stops before its first pass.
+    run_directory = prepared_run(String[])
+    touch(joinpath(run_directory, "claims", ".passed"))
+    register_tree()
+    run_nested_tests()
+    @test isempty(ran_names)
 
     # The creator waits for another runner that still runs, until that one writes its results.
     run_directory = prepared_run(String[])
@@ -1034,7 +1049,7 @@ function prune_tests()::Nothing
     register_tree()
     run_nested_tests()
     @test readdir(parent_directory) == [".deleted", ".gitignore", "current", "full", "going", "other"]
-    @test readdir(run_directory) == ["prefixes", "runners", "status"]
+    @test readdir(run_directory) == ["claims", "prefixes", "runners", "status"]
 
     write(joinpath(parent_directory, ".gitignore"), "kept\n")
     failed_directory = joinpath(parent_directory, "failed")
@@ -1061,8 +1076,8 @@ function local_claims_tests()::Nothing
     claims_root = mktempdir()
     @test_throws "NestedTests: --claims requires --run" test_prefixes(["--claims", joinpath(claims_root, "none")])
 
-    # The claims are in the given directory, which the run creates if needed, and links to. A passed run deletes it,
-    # with anything else in it, such as a runner's compile trace, and its link to it.
+    # The claims are in the given directory, which the run creates if needed, and links to. A passed run empties it,
+    # including anything else in it, such as a runner's compile trace, but keeps it, and its link to it.
     passed_directory = joinpath(base_directory, "passed")
     passed_claims_directory = joinpath(claims_root, "passed")
     test_prefixes(["-r", passed_directory, "--claims", passed_claims_directory * "/"])
@@ -1073,11 +1088,12 @@ function local_claims_tests()::Nothing
     register_tree()
     printed = printed_by(run_nested_tests)
     @test ran_names == ["top/a", "top/b", "top/c"]
-    @test occursin("NestedTests: deleting $(passed_claims_directory) in the background", printed)
-    @test !ispath(claims_path)
-    deleted_directory = joinpath(claims_root, ".deleted")
-    @test timedwait(() -> !ispath(passed_claims_directory) && isempty(readdir(deleted_directory)), 10.0) == :ok
+    @test occursin("NestedTests: emptying $(realpath(passed_claims_directory)) in the background", printed)
+    @test readlink(claims_path) == passed_claims_directory
+    @test timedwait(() -> readdir(passed_claims_directory) == [".passed"], 10.0) == :ok
 
+    # Once a later run deleted its claims, the passed run can't be continued.
+    rm(passed_claims_directory; recursive = true)
     @test_throws "NestedTests: the continued run has no claims: $(passed_directory)" test_prefixes([
         "-r",
         joinpath(base_directory, "continued"),
@@ -1388,7 +1404,7 @@ nested_test("runners") do
     @test isfile(joinpath(run_directory, "compiles.tsv")) == is_traced
     @test read(joinpath(run_directory, "status"), String) == "passed\n"
 
-    @test !ispath(joinpath(run_directory, "claims"))
+    @test timedwait(() -> readdir(joinpath(run_directory, "claims")) == [".passed"], 10.0) == :ok
 end
 
 # Runs a script in a fresh Julia process, and returns whether it succeeded, and its output.
