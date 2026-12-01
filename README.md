@@ -1,6 +1,6 @@
-# NestedTests v0.4.1 - run tests in nested environments.
+# NestedTests v0.4.2 - run tests in nested environments.
 
-See the [v0.4.1 documentation](https://tanaylab.github.io/NestedTests.jl/v0.4.1) for details.
+See the [v0.4.2 documentation](https://tanaylab.github.io/NestedTests.jl/v0.4.2) for details.
 
 ## Motivation
 
