@@ -93,8 +93,10 @@ process to claim a test with nested tests runs its code once to list them, then 
 fails, the nested tests don't run, and the count of test cases of its top-level test is shown as `?`. A process which
 starts after the run passed, as a slow one may with few tests, runs nothing and doesn't fail.
 
-Each process writes its test output to a log in the run directory, and prints one line with its counts. One of them
-prints a status line every 10 seconds. The process that created the run waits for the others, prints one line per
+Each process writes its test output to a log in the run directory, and prints one line with its counts. Its log
+messages go to that log too, through a `ConsoleLogger` of its own, so a logger the test script installed isn't used. A
+test that needs a logger of its own sets it around its code, with `with_logger`. One of the processes prints a status
+line every 10 seconds. The process that created the run waits for the others, prints one line per
 top-level test and the logs of the processes that didn't pass, and fails if the run did. It also prints a report of
 the time spent, and the speedup over an estimated serial run. Each process compiles a test's code just before running
 it, so the report tells compiling from testing. The compiles while a test's code runs are reported only when the

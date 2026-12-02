@@ -1757,7 +1757,8 @@ end lists every failed top-level test.
 
 With a run directory (`--run`, see [`test_prefixes`](@ref)), this process is one of the run's runners. Each runner
 claims the tests no other runner has claimed, so no test runs twice. A runner's test output goes to its log, in the run
-directory, and it prints one line with its counts. It returns once every test in the run has ended, in any runner. The
+directory, and it prints one line with its counts. Its log messages go to that log through a `ConsoleLogger` of its own,
+so a logger the test script installed isn't used. It returns once every test in the run has ended, in any runner. The
 runner that created the run then waits for the others, prints one line per top-level test and the logs of the runners
 that didn't pass, and fails if the run did. A runner which starts after the run passed runs nothing, and doesn't fail.
 """
