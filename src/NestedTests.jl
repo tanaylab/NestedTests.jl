@@ -32,6 +32,9 @@ end
 
 RUN_PREFIXES::Vector{Vector{SubString{String}}} = Vector{SubString{String}}[]
 
+# The prefixes that a test of a serial run lies inside.
+const MATCHED_PREFIXES = Set{Vector{SubString{String}}}()
+
 # The state of the global random number generator when the tests started to run. Every pass starts from it, so a test
 # sees the same random values in a full run, a prefix run and a parallel run.
 SAVED_RNG::Xoshiro = Xoshiro(0)
@@ -102,7 +105,7 @@ SPREAD_FRACTION::Float64 = 0.0
 
 Specify the arguments of the run, usually `ARGS`. Each plain argument is a prefix of the tests to run. Only tests whose
 [`test_name`](@ref) matches any of these prefixes will be run. If there are no prefixes (the default), all the tests
-will be run.
+will be run. A prefix that matches no test fails a run that passed otherwise.
 
 The flags are:
 
@@ -1313,6 +1316,13 @@ function finish_run(start_time_ns::UInt64)::Nothing
     if !isempty(failed_runners)
         push!(failed_lines, "The runners that didn't pass: $(join(failed_runners, " "))")
     end
+    # A run that failed may have stopped before it reached the tests of some prefixes.
+    if isempty(failed_lines)
+        prefixes = unmatched_prefixes()
+        if !isempty(prefixes)
+            push!(failed_lines, "The prefixes that matched no test: $(join(prefixes, " "))")
+        end
+    end
     is_passed = isempty(failed_lines) && isempty(failed_runners)
     rm(joinpath(RUN_DIRECTORY, "progress"); force = true)
     write(joinpath(RUN_DIRECTORY, "status"), is_passed ? "passed\n" : "failed\n")
@@ -1487,6 +1497,17 @@ function does_cover(prefixes::Vector{String}, older_prefixes::Vector{String})::B
         return any(
             length(older_names) >= length(prefix_names) && matches_prefix(older_names, prefix_names) for
             prefix_names in prefixes_names
+        )
+    end
+end
+
+# The run's prefixes that no claimed test lies inside. The claims include the leaves copied from a continued run.
+function unmatched_prefixes()::Vector{String}
+    claims_names = Vector{String}[String.(split(entry, '\t')) for entry in readdir(joinpath(RUN_DIRECTORY, "claims"))]
+    return filter(read_run_prefixes(RUN_DIRECTORY)) do prefix
+        prefix_names = split(prefix, "/")
+        return !any(
+            length(names) >= length(prefix_names) && matches_prefix(names, prefix_names) for names in claims_names
         )
     end
 end
@@ -1778,6 +1799,7 @@ function run_nested_tests()::Nothing
     end
 
     failures = String[]
+    empty!(MATCHED_PREFIXES)
     try
         for (name, code) in REGISTERED_TESTS
             try
@@ -1791,6 +1813,12 @@ function run_nested_tests()::Nothing
         end
     finally
         empty!(REGISTERED_TESTS)
+    end
+    if isempty(failures)
+        prefixes = String[join(prefix, "/") for prefix in RUN_PREFIXES if !(prefix in MATCHED_PREFIXES)]
+        if !isempty(prefixes)
+            push!(failures, "The prefixes that matched no test: $(join(prefixes, " "))")
+        end
     end
     if !isempty(failures)
         throw(Test.FallbackTestSetException(join(failures, "\n")))
@@ -1927,6 +1955,11 @@ function deep_nested_test(@nospecialize(code::Function), name::AbstractString)::
     is_case = true
     try
         if matches_prefixes(TEST_NAMES)
+            for prefix in RUN_PREFIXES
+                if length(TEST_NAMES) >= length(prefix) && matches_prefix(TEST_NAMES, prefix)
+                    push!(MATCHED_PREFIXES, prefix)
+                end
+            end
             # The barrier stops inference from compiling the code of the whole subtree of each top-level test up front.
             Base.inferencebarrier(code)()
         else

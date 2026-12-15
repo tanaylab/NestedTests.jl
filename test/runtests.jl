@@ -102,9 +102,18 @@ abort_on_first_failure(false)
 empty!(lines)
 
 test_prefixes(["other"])
-all_tests()
-run_nested_tests()
+@test_throws "The prefixes that matched no test: other" begin
+    all_tests()
+    run_nested_tests()
+end
 @test isempty(lines)
+
+test_prefixes(["top/mid_2/deep_1", "top/mid_2/deep_1/missing"])
+@test_throws "The prefixes that matched no test: top/mid_2/deep_1/missing" begin
+    all_tests()
+    run_nested_tests()
+end
+empty!(lines)
 
 test_prefixes(["top/mid_2"])
 println("\nExpect no test failures:")
@@ -498,6 +507,12 @@ function pass_tests()::Nothing
     run_nested_tests()
     @test ran_names == ["top/b"]
     @test NestedTests.CLAIMED_CASES == Dict("top" => 2)
+
+    # The leaf `top/b` runs for `top/b/x`, but doesn't lie inside it.
+    prepared_run(String[]; arguments = ["top/b", "top/b/x", "other"])
+    register_tree()
+    @test_throws "The prefixes that matched no test: top/b/x other" run_nested_tests()
+    @test ran_names == ["top/b"]
 
     # A claim the code never reaches, such as one copied from an older run, is ignored.
     prepared_run(["top/ghost/child"])
@@ -957,6 +972,15 @@ function continue_tests()::Nothing
     @test isempty(NestedTests.RUN_PREFIXES)
 
     @test_throws "NestedTests: --expand requires --continue" test_prefixes(["-r", joinpath(base_directory, "no"), "-e"])
+
+    # The leaf `top/a` passed in the older run, so it doesn't run again, but it still matches the prefix.
+    passed_directory = joinpath(base_directory, "passed")
+    write_claimed_run(passed_directory, ["top/a"], ["top/a", "top/a.ended"])
+    test_prefixes(["-r", joinpath(base_directory, "repeated"), "-c", passed_directory, "top/a"])
+    empty!(ran_names)
+    register_tree()
+    run_nested_tests()
+    @test isempty(ran_names)
 
     test_prefixes(String[])
     return nothing

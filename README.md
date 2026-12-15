@@ -52,7 +52,8 @@ doesn't stop the others, and the error at the end lists every failed top-level t
 
 You can also restrict the set of test cases that will be executed by specifying a list of prefixes, e.g.
 `test_prefixes(["top"])` will restrict the executed tests to only cases nested under `top`. The usual way is to start
-`test/runtests.jl` with `test_prefixes(ARGS)`, so the arguments of the test run choose the tests.
+`test/runtests.jl` with `test_prefixes(ARGS)`, so the arguments of the test run choose the tests. A prefix that
+matches no test, such as a misspelled one, fails the run.
 
 ## Test names
 
