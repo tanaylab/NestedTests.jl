@@ -824,7 +824,8 @@ function dead_runner_tests()::Nothing
         sleep(0.1)
     end
     @test !NestedTests.is_runner_dead(runner_directory)
-    kill(holder)
+    # The child doesn't always exit on SIGTERM.
+    kill(holder, Base.SIGKILL)
     wait(holder)
     @test NestedTests.is_runner_dead(runner_directory)
 
