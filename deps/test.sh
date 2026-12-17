@@ -19,6 +19,23 @@ if ! [[ "$TEST_RUNNERS" =~ ^[1-9][0-9]*$ ]]; then
     echo "TEST_RUNNERS is not a positive number: $TEST_RUNNERS" >&2
     exit 1
 fi
+# Some code paths run only with one thread. `ONE_THREAD_TESTS` lists the prefixes of the tests which a full run (one
+# without arguments) runs again once it passes, in one process with one thread. Their coverage counts with that of the
+# run before them. The package's `Makefile` sets it.
+if [ $# = 0 ]; then
+    IS_FULL_RUN=1
+else
+    IS_FULL_RUN=""
+fi
+CALLER_TRACE_COMPILE=${METACELLS_TRACE_COMPILE:-}
+run_one_thread_tests() {
+    if [ -n "$IS_FULL_RUN" ] && [ -n "${ONE_THREAD_TESTS:-}" ]; then
+        read -r -a ONE_THREAD_PREFIXES <<< "$ONE_THREAD_TESTS"
+        JULIA_NUM_THREADS=1 METACELLS_TRACE_COMPILE=$CALLER_TRACE_COMPILE \
+            julia --compiled-modules=strict --color=no deps/test.jl "${ONE_THREAD_PREFIXES[@]}" \
+            || (rm -rf src/*.cov src/*/*.cov test/*.cov && false)
+    fi
+}
 # Pkg runs the tests in `test/`, so a `--continue` directory is made absolute here.
 ARGUMENTS=()
 while [ $# -gt 0 ]; do
@@ -42,6 +59,7 @@ done
 if [ "$TEST_RUNNERS" = 1 ]; then
     julia --compiled-modules=strict --color=no deps/test.jl "${ARGUMENTS[@]}" \
         || (rm -rf src/*.cov src/*/*.cov test/*.cov && false)
+    run_one_thread_tests
     exit 0
 fi
 RUN_DIRECTORY="$PWD/.nested_tests/$(date +%Y-%m-%d.%H-%M-%S).$(hostname -s)"
@@ -71,3 +89,4 @@ if [ -n "$DID_ANY_FAIL" ]; then
     rm -rf src/*.cov src/*/*.cov test/*.cov
     exit 1
 fi
+run_one_thread_tests

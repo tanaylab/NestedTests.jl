@@ -17,7 +17,7 @@ TODO = todo
 TODO_X = $(TODO)x
 
 .PHONY: ci
-ci: format ascii check coverage docs $(TODO_X) unindexed_files check_tools
+ci: format ascii check coverage docs $(TODO_X) unindexed_files check_tools shared_manifest
 
 $(TODO_X): deps/.did.$(TODO_X)
 
@@ -32,6 +32,10 @@ unindexed_files:
 .PHONY: check_tools
 check_tools:
 	@deps/check_tools.sh
+
+.PHONY: shared_manifest
+shared_manifest:
+	@deps/shared_manifest.sh
 
 # The check that the sources are ASCII lists each line which has a non-ASCII character.
 .PHONY: ascii
