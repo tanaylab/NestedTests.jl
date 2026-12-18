@@ -1600,7 +1600,7 @@ end
 # Compiles a node's code just before it runs: its closure, and everything the closure calls statically. Adds the wall
 # time to the pass's static compile and to the node's. Code compiled before takes almost no time. If the runner is
 # traced, records the part of the trace this compile wrote, if any.
-function compile_node_code(@nospecialize(code::Function), path::String)::Nothing
+Base.@nospecializeinfer function compile_node_code(@nospecialize(code::Function), path::String)::Nothing
     global PASS_COMPILE_SECONDS
     trace_start = isempty(TRACE_PATH) ? 0 : filesize(TRACE_PATH)
     start_time = time()
@@ -1620,7 +1620,7 @@ end
 # A node in a parallel pass. The pass enters only the nodes on the path to its target. The target runs with its
 # children skipped, to list them, and that ends the pass. A leaf target ends then. A parent ends when all its children
 # ended, or when it fails. A node on the path whose code doesn't call the next node of the path is an error.
-function parallel_nested_test(@nospecialize(code::Function), name::AbstractString)::Nothing
+Base.@nospecializeinfer function parallel_nested_test(@nospecialize(code::Function), name::AbstractString)::Nothing
     global FULL_NAME
     global DEPTH
     global PASS_NODE_PATH
@@ -1751,7 +1751,7 @@ nested tests.
 
 A top-level `nested_test` doesn't run its test. It registers it, and [`run_nested_tests`](@ref) runs it later.
 """
-function nested_test(@nospecialize(code::Function), name::AbstractString)::Nothing
+Base.@nospecializeinfer function nested_test(@nospecialize(code::Function), name::AbstractString)::Nothing
     if DEPTH == 0
         check_test_name(name, String[])
         if any(registered_name == name for (registered_name, _) in REGISTERED_TESTS)
@@ -1845,7 +1845,7 @@ function fail_unran_tests(exit_code::Integer)::Nothing
     return nothing
 end
 
-function top_nested_test(@nospecialize(code::Function), name::AbstractString)::Nothing
+Base.@nospecializeinfer function top_nested_test(@nospecialize(code::Function), name::AbstractString)::Nothing
     global FULL_NAME
     global DEPTH
     global CASES
@@ -1912,7 +1912,7 @@ function top_nested_test(@nospecialize(code::Function), name::AbstractString)::N
     end
 end
 
-function deep_nested_test(@nospecialize(code::Function), name::AbstractString)::Nothing
+Base.@nospecializeinfer function deep_nested_test(@nospecialize(code::Function), name::AbstractString)::Nothing
     global FULL_NAME
     global NEXT_TEST
     global DEPTH
