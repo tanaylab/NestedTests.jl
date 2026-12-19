@@ -1537,6 +1537,7 @@ function run_pass()::Symbol
     global ROOT_BLOCKERS
 
     DEPTH = 1
+    # Each test starts from the saved state of the global random generator.
     copy!(Random.default_rng(), SAVED_RNG)  # NOFLOSS
     PASS_START_TIME = time()
     IS_CLAIM_PASS = false
@@ -1785,6 +1786,8 @@ that didn't pass, and fails if the run did. A runner which starts after the run 
 """
 function run_nested_tests()::Nothing
     global SAVED_RNG
+    # Tests use the global random generator. Each test starts from its state here, so its results don't depend on the
+    # tests that ran before it.
     SAVED_RNG = copy(Random.default_rng())  # NOFLOSS
 
     if !isempty(RUN_DIRECTORY)
@@ -1871,6 +1874,7 @@ Base.@nospecializeinfer function top_nested_test(@nospecialize(code::Function), 
 
         while NEXT_TEST[1] < 2 && (!ABORT_ON_FIRST_FAILURE || ERRORS == 0)
             @debug "Look for next test..."
+            # Each test starts from the saved state of the global random generator.
             copy!(Random.default_rng(), SAVED_RNG)  # NOFLOSS
             THIS_TEST[1] = 0
             empty!(SIBLINGS_NAMES)
