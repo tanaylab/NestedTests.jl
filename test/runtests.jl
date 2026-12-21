@@ -1054,6 +1054,15 @@ end
 
 finish_tests()
 
+# The entries of the directory of a run which finished. A run in a process with a timed trace also writes its compiles.
+function finished_run_entries()::Vector{String}
+    if isempty(NestedTests.timed_trace_path())
+        return ["claims", "prefixes", "runners", "status"]
+    else
+        return ["claims", "compiles.tsv", "prefixes", "runners", "status"]  # FLAKY TESTED
+    end
+end
+
 function prune_tests()::Nothing
     parent_directory = mktempdir()
     write_claimed_run(joinpath(parent_directory, "covered"), ["top/a"], ["top/a", "top/a.ended"])
@@ -1075,7 +1084,7 @@ function prune_tests()::Nothing
     register_tree()
     run_nested_tests()
     @test readdir(parent_directory) == [".deleted", ".gitignore", "current", "full", "going", "other"]
-    @test readdir(run_directory) == ["claims", "prefixes", "runners", "status"]
+    @test readdir(run_directory) == finished_run_entries()
 
     write(joinpath(parent_directory, ".gitignore"), "kept\n")
     failed_directory = joinpath(parent_directory, "failed")
@@ -1089,7 +1098,7 @@ function prune_tests()::Nothing
         run_nested_tests()
     end
     @test readdir(parent_directory) == [".deleted", ".gitignore", "current", "failed", "full", "going", "other"]
-    @test readdir(failed_directory) == ["claims", "prefixes", "runners", "status"]
+    @test readdir(failed_directory) == finished_run_entries()
 
     test_prefixes(String[])
     return nothing
