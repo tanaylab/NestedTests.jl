@@ -1484,7 +1484,7 @@ function parameter_type(signature::Type, parameter::Any)::Any
 end
 
 # The methods of a callee which are defined in the `paths`, except for plain constructors. A method defined in another
-# copy of the package counts as defined in the package's own file (see `package_paths.jl`).
+# copy of the repository counts as defined in the current copy's file (see `package_paths.jl`).
 function package_methods_of(callee::Union{Function, Type}, paths::Set{String})::Vector{Method}
     return Method[
         callee_method for callee_method in methods(callee) if

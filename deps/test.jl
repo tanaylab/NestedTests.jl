@@ -55,7 +55,7 @@ end
 # the tracefile `coverage-<pid>.info`, in the directory `TEST_COVERAGE_DIRECTORY`, from which `coverage_files.jl`
 # writes the package's own coverage files.
 push!(julia_args, "--code-coverage=$(joinpath(ENV["TEST_COVERAGE_DIRECTORY"], "coverage-%p.info"))")
-Pkg.test(; coverage = "@$(live_package_directory())", julia_args = julia_args, test_args = Base.ARGS)
+Pkg.test(; coverage = "@$(live_repository_directory())", julia_args = julia_args, test_args = Base.ARGS)
 
 if CountWarnings.seen_problems > 1
     exit(1)

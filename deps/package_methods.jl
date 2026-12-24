@@ -22,8 +22,8 @@ function package_modules(root_module::Module)::Set{Module}
 end
 
 # Call `visit(method, path)` for each method of the `modules` which has a body and is defined in the `paths`. A
-# `@generated` method has no body. A method defined in another copy of the package counts as defined in the package's
-# own file with the same path within the package (see `package_paths.jl`).
+# `@generated` method has no body. A method defined in another copy of the repository counts as defined in the current
+# copy's file with the same path within the repository (see `package_paths.jl`).
 function foreach_package_method(visit::Function, modules::Set{Module}, paths::Set{String})::Nothing
     path_per_file = Dict{Symbol, String}()
     Base.visit(Core.methodtable) do method

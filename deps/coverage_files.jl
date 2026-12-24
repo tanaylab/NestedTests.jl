@@ -1,12 +1,12 @@
 # Write the package's coverage files from the LCOV tracefiles of the test processes, in the directory given as the only
-# argument. The tracefile `coverage-<pid>.info` gives a `<file>.<pid>.cov` beside each file of the package it counts,
-# as Julia writes them without a tracefile. A file of another copy of the package counts for the package's own file
-# with the same path within the package.
+# argument. The tracefile `coverage-<pid>.info` gives a `<file>.<pid>.cov` beside each file of the repository it
+# counts, as Julia writes them without a tracefile. A file of another copy of the repository counts for the current
+# copy's file with the same path within the repository.
 
 include("package_paths.jl")
 
-# The counts per line of each file of the package which the tracefile at `tracefile_path` counts, by the file's path
-# within the package. A line of code which never ran has a count of 0. Other lines have no count.
+# The counts per line of each file of the repository which the tracefile at `tracefile_path` counts, by the file's path
+# within the repository. A line of code which never ran has a count of 0. Other lines have no count.
 function counts_of_tracefile(
     tracefile_path::AbstractString,
     live_directory::AbstractString,
@@ -15,7 +15,7 @@ function counts_of_tracefile(
     counts = nothing
     for line in eachline(tracefile_path)
         if startswith(line, "SF:")
-            path = path_in_package(line[4:end], live_directory)
+            path = path_in_repository(line[4:end], live_directory)
             counts = path === nothing ? nothing : get!(Dict{Int, Int}, counts_per_path, path)
         elseif startswith(line, "DA:") && counts !== nothing
             fields = split(line[4:end], ",")
@@ -39,11 +39,13 @@ function write_coverage_file(coverage_path::AbstractString, path::AbstractString
 end
 
 @assert length(ARGS) == 1 "usage: julia deps/coverage_files.jl <tracefiles directory>"
-live_directory = live_package_directory()
+live_directory = live_repository_directory()
+current_directory = current_repository_directory()
 for tracefile_name in readdir(ARGS[1])
     pid_match = match(r"^coverage-([0-9]+)\.info$", tracefile_name)
     @assert pid_match !== nothing "not a tracefile: $(joinpath(ARGS[1], tracefile_name))"
     for (path, counts) in counts_of_tracefile(joinpath(ARGS[1], tracefile_name), live_directory)
-        write_coverage_file("$(path).$(pid_match[1]).cov", path, counts)
+        file = joinpath(current_directory, path)
+        write_coverage_file("$(file).$(pid_match[1]).cov", file, counts)
     end
 end
