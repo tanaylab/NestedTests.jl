@@ -1387,7 +1387,10 @@ end
 nested_test("runners") do
     base_directory = mktempdir()
     run_directory = joinpath(base_directory, "run")
-    log_path = joinpath(base_directory, "leaves.log")
+    # Each leaf that runs creates a file named by its path and its runner's process, so a leaf that ran twice shows. A
+    # shared log would lose lines: Julia opens a file for appending by seeking to its end, so two runners which open it
+    # at once write at the same offset.
+    leaves_directory = mkdir(joinpath(base_directory, "leaves"))
     script = """
         using NestedTests
         test_prefixes(["-r", $(repr(run_directory))])
@@ -1398,9 +1401,8 @@ nested_test("runners") do
                         for leaf in ("p", "q", "r")
                             nested_test(leaf) do
                                 sleep(0.05)
-                                open($(repr(log_path)), "a") do io
-                                    return println(io, test_name())
-                                end
+                                leaf_name = replace(test_name(), "/" => ".")
+                                return touch(joinpath($(repr(leaves_directory)), "\$(leaf_name).\$(getpid())"))
                             end
                         end
                     end
@@ -1411,25 +1413,26 @@ nested_test("runners") do
         """
     results = run_runners(script, 3, base_directory)
     for (is_success, output) in results
-        @test is_success
         if !is_success
             println(output)
         end
+        @test is_success
     end
 
     expected_leaves = [
         "$(top)/$(middle)/$(leaf)" for top in ("x", "y", "z") for middle in ("1", "2", "3") for leaf in ("p", "q", "r")
     ]
-    # The log is read once, so what is printed on a mismatch is what the test saw.
-    logged_leaves = readlines(log_path)
-    @test sort(logged_leaves) == expected_leaves
-    if sort(logged_leaves) != expected_leaves
-        println("Missing leaves: ", setdiff(expected_leaves, logged_leaves))
-        println("The leaves log: ", repr(join(logged_leaves, "\n")))
+    # The files are listed once, so what is printed on a mismatch is what the test saw.
+    leaf_files = readdir(leaves_directory)
+    ran_leaves = sort!([join(split(leaf_file, ".")[1:3], "/") for leaf_file in leaf_files])
+    if ran_leaves != expected_leaves
+        println("Missing leaves: ", setdiff(expected_leaves, ran_leaves))
+        println("The leaves' files: ", join(leaf_files, " "))
         for (_, output) in results
             println("A runner's output: ", repr(output))
         end
     end
+    @test ran_leaves == expected_leaves
 
     cases = 0
     for (_, output) in results
