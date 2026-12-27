@@ -1,7 +1,7 @@
-# Fail if the package was loaded from a cache compiled in a copy of its repository other than its live tree and the
-# worktrees of its gate directories (e.g. a copy made by a spike). Such a cache serves the package when the files are
-# the same, but its methods name the files of that copy. The tests' coverage, floss, JET and the code lines then skip
-# these methods. The message names the cache file to delete.
+# Fail if the package was loaded from a cache compiled in a copy of its repository other than its live tree, the
+# worktrees of its gate directories and the current copy (e.g. a copy made by a spike). Such a cache serves the package
+# when the files are the same, but its methods name the files of that copy. The tests' coverage, floss, JET and the code
+# lines then skip these methods. The message names the cache file to delete.
 
 using TOML
 
@@ -26,7 +26,7 @@ Base.visit(Core.methodtable) do method
         file = String(method.file)
         physical_file = isfile(file) ? realpath(file) : file
         if startswith(physical_file, "/") &&
-           path_in_repository(physical_file, live_directory) === nothing &&
+           path_in_repository(physical_file, live_directory, current_directory) === nothing &&
            any(own_path -> endswith(physical_file, "/$(own_path)"), own_paths)
             push!(foreign_files, physical_file)
         end
