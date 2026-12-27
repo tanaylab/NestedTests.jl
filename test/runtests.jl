@@ -1,7 +1,7 @@
+using NestedTests
+
 using Random
 using Test
-
-using NestedTests
 
 lines::Vector{String} = String[]
 
